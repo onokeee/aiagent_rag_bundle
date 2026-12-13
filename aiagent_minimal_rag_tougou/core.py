@@ -6825,6 +6825,48 @@ def plan_columns(df: pd.DataFrame) -> list[dict]:
             for orig, name in zip(df.columns, names)]
 
 
+#: 列の型として使えるもの。取り込み画面の型の欄もこの3つだけを選ばせる（infer_type が返すのもこの3つ）。
+COLUMN_TYPES = ("TEXT", "INTEGER", "REAL")
+
+
+def column_type(value) -> str:
+    """列の型の指定を、決まった綴り（TEXT / INTEGER / REAL）にして返す。使えない指定なら ""。
+
+    大文字小文字と前後の空白は寛容に読む（"text"・" Integer " も通す）。
+    """
+    t = value.strip().upper() if isinstance(value, str) else ""
+    return t if t in COLUMN_TYPES else ""
+
+
+def check_column_types(columns: list[dict], saved: bool = False) -> None:
+    """列の型を決まった綴りにそろえる（columns をその場で書き換える）。使えない型があれば止める。
+
+    型の文字は CREATE TABLE の文にそのまま入る。確かめずに通すと、
+      ・知らない型（例: 文字列）は SQLite が数値寄りの列として扱い、"007" が 7 に変わって保存される
+      ・制約や別の列など、SQL の断片を書けてしまう
+    なので、決まった3種類以外は表を作る前に断る。画面は選択肢でしか選べないが、
+    API を直接叩かれた場合と、登録済みの設定に知らない型が入っていた場合を守る。
+
+    知らない型を TEXT に読み替えて通すことはしない。登録済みの設定（saved=True）でそうすると、
+    それまで数として入っていた列が黙って文字の列に変わり、その表を使う比較や集計の結果が変わる。
+    止めれば表は前の内容のまま残り、設定の一覧に理由が出るので、設定を作り直してもらえる
+    （列が足りないときなど、設定とファイルが合わないときの扱いと同じ）。
+    """
+    bad = []
+    for c in columns:
+        t = column_type(c.get("型"))
+        if t:
+            c["型"] = t
+            continue
+        shown = str(c.get("型") if c.get("型") is not None else "").strip()[:30] or "（空）"
+        bad.append(f"列「{c.get('列名')}」の型「{shown}」")
+    if bad:
+        raise ImportError_(
+            "、".join(bad) + "は使えません。"
+            "型は TEXT（文字）・INTEGER（整数）・REAL（小数）のどれかにしてください。"
+            + ("取り込み画面で開き直して、設定を作り直してください。" if saved else ""))
+
+
 def _cast(series: pd.Series, sqlite_type: str):
     """SQLiteに渡せる素のPython値（int / float / str / None）に揃える。
 
@@ -6942,6 +6984,8 @@ def import_dataframe(db_path: Path, table: str, df: pd.DataFrame, columns: list[
             f"行数が多すぎます（{len(df):,}行 / 上限 {config.IMPORT_MAX_ROWS:,}行）。")
     if not columns:
         raise ImportError_("取り込む列がありません。")
+    # 型はこの下で CREATE TABLE の文に入る。呼び出し側が確かめ忘れても、ここで必ず止める
+    check_column_types(columns)
 
     data, degraded = prepare_frame(df, columns)
 
@@ -6999,6 +7043,7 @@ def import_dataframe(db_path: Path, table: str, df: pd.DataFrame, columns: list[
             conn.execute(f"DROP TABLE IF EXISTS {_importer_qi(table)}")
             have = False
         if not have:
+            # 型は引用なしで文に入る。入るのは check_column_types を通った3種類の綴りだけ
             cols_sql = ", ".join(f"{_importer_qi(c['列名'])} {c['型']}" for c in write_cols)
             conn.execute(f"CREATE TABLE {_importer_qi(table)} ({cols_sql})")
         else:
@@ -7907,6 +7952,8 @@ def _run_job_locked(job: dict, kind: str = "auto", user: str | None = None,
         cols = [dict(c) for c in (job.get("columns") or [])]
         if not cols:
             cols = importer.plan_columns(df)
+        # 登録済みの設定に知らない型が入っていたら動かさない（表は前の内容のまま残す）
+        importer.check_column_types(cols, saved=True)
         missing = [c["元の列名"] for c in cols if c["元の列名"] not in df.columns]
         if missing:
             if len(missing) == len(cols):
@@ -18556,6 +18603,21 @@ def _read_source(body: dict, nrows=None):
                                delimiter=delim, nrows=nrows)
 
 
+def _import_columns(body: dict):
+    """本文の列の一覧（取り込む列だけ）を取り込みで使う形にして、(列の一覧, 型の不備の文) を返す。
+
+    型は決まった3種類だけを通し、決まった綴りにそろえる（理由は importer.check_column_types）。
+    不備が無ければ文は ""。type の項目が無い列も、英語の 500 にせず同じ文で断る。
+    """
+    cols = [{"元の列名": c["source"], "列名": importer.safe_name(c["name"], c["source"]),
+             "型": c.get("type")} for c in (body.get("columns") or []) if c.get("include")]
+    try:
+        importer.check_column_types(cols)
+    except importer.ImportError_ as e:
+        return cols, str(e)
+    return cols, ""
+
+
 # =============================================================================
 # Webスクレイピング（scrapers/ の .py を試して、出来たファイルを取り込み元にする）
 # =============================================================================
@@ -18708,10 +18770,11 @@ def _log_manual(db_path, body: dict, mode: str, ok: bool, message: str,
 @admin_required
 def run():
     body = _body()
-    cols = [{"元の列名": c["source"], "列名": importer.safe_name(c["name"], c["source"]),
-             "型": c["type"]} for c in (body.get("columns") or []) if c.get("include")]
+    cols, type_error = _import_columns(body)
     if not cols:
         return jsonify({"error": "取り込む列が選ばれていません。"}), 400
+    if type_error:
+        return jsonify({"error": type_error}), 400
     # 表は必ずどれかのまとまりに入れる（まとまり__表名）。画面でも選ばせているが、
     # ここを通さないと、まとまりに属さない表がカタログに紛れ込む。
     # 代わりの名前は使わせない（空のまま "col" になると、足りないのが
@@ -18927,8 +18990,7 @@ def job_save():
         return jsonify({"error": "アップロードしたファイルは定期取り込みに登録できません"
                                  "（サーバ上に置かれていないため、次回以降読み直せません）。"
                                  "取り込み元フォルダに置いたファイルを選んでください。"}), 400
-    cols = [{"元の列名": c["source"], "列名": importer.safe_name(c["name"], c["source"]),
-             "型": c["type"]} for c in (body.get("columns") or []) if c.get("include")]
+    cols, type_error = _import_columns(body)
     # 取り込み先は常に唯一のDB（クライアントの指定は使わない）
     sole = db.list_db_files()
     if not sole:
@@ -18982,6 +19044,8 @@ def job_save():
                                             and body.get("scrape_interval_minutes") not in (None, "")
                                             else def_interval)
     errors = jobs.validate_job(draft)
+    if type_error:
+        errors.append(type_error)          # 列の型の不備も、ほかの不備といっしょに知らせる
     if errors:
         return jsonify({"error": " / ".join(errors)}), 400
     if scraper:
