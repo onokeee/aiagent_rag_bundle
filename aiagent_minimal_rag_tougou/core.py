@@ -1,6 +1,6 @@
 """core.py — アプリ本体（土台・データと画面）。
 
-ファイルは5本。
+ファイルは6本。
 
   core.py    土台・データ（db / catalog / importer / jobs / chats …）と
              画面（Flask のルート11本）、起動とCLI
@@ -8,6 +8,8 @@
   assets.py  画面の素材（HTML・CSS・JS。ロジックは無い）
   config.py  設定
   auth.py    ログイン
+  reader.py  ファイル（Excel / CSV）を読む部品。別のプロセスでも同じものを使うので、
+             このファイル（core.py）を読み込まずに単独で動くようにしてある
 
 起動とCLIはこのファイル（末尾の「起動」セクション参照）:
   python core.py                 ← 通常はこれで起動する
@@ -3185,6 +3187,64 @@ def _profile_lock(db_path) -> threading.Lock:
         return lk
 
 
+# --- 「数え直し待ち」の印 -----------------------------------------------------------
+#
+# 質問のときの取り込み直しは、表を1つ取り込むたびに控えを更新せず、全部終わってから
+# まとめて1回だけ更新する（全表の読み直しを、取り込んだ表の数だけ繰り返さないため）。
+# そのあいだに別の人の処理が控えを更新すると、「行数も列も同じで、値だけ変わった表」は
+# 中身が変わったと気づけず、値の分布が古いまま持ち越される。それを防ぐため、取り込んだ表の
+# 名前をここに書いておき、控えを更新する人が誰であっても、その表は必ず数え直す。
+# ファイルに書くので、まとめての更新の前にアプリが止まっても印は残る。
+# 印の読み書きは、控えの鍵（_profile_lock）の中で行う。
+
+def _recount_path(db_path) -> Path:
+    return config.PROFILE_CACHE_DIR / (Path(db_path).name + ".recount.json")
+
+
+def _recount_waiting(db_path) -> set:
+    """数え直し待ちの表（取り込んだが、控えの値の分布をまだ数え直していない表）の名前。"""
+    try:
+        data = json.loads(_recount_path(db_path).read_text(encoding="utf-8"))
+    except Exception:
+        return set()
+    return {str(x) for x in data} if isinstance(data, list) else set()
+
+
+def _recount_write(db_path, names: set) -> None:
+    p = _recount_path(db_path)
+    if names:
+        config.PROFILE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        config.write_text_atomic(p, json.dumps(sorted(names), ensure_ascii=False))
+    else:
+        p.unlink(missing_ok=True)
+
+
+def _recount_done(db_path, names: set) -> None:
+    """数え直しが済んだ表の印を消す（控えを書けたあとに、控えの鍵の中で呼ぶ）。"""
+    if not names:
+        return
+    try:
+        _recount_write(db_path, _recount_waiting(db_path) - names)
+    except OSError as e:
+        # 消せなくても害は無い（次の更新でその表をもう一度数え直すだけ）
+        print(f"[catalog] 数え直し待ちの印を消せませんでした: {e}")
+
+
+def mark_recount(db_path, tables) -> None:
+    """取り込んだ表に「数え直し待ち」の印を付ける（控えの更新をあとでまとめて行うとき用）。
+
+    取り込みが終わったあと、取り込みの鍵の外で呼ぶ（控えの鍵を待つことがあるため）。
+    """
+    db_path = Path(db_path)
+    add = {tables} if isinstance(tables, str) else {str(t) for t in (tables or ())}
+    if not add:
+        return
+    with _profile_lock(db_path):
+        cur = _recount_waiting(db_path)
+        if not add <= cur:
+            _recount_write(db_path, cur | add)
+
+
 def refresh_profile(db_path, changed=()) -> None:
     """取り込み・改名・削除のあとに、表の一覧の控えを更新する。
 
@@ -3217,6 +3277,9 @@ def _refresh_profile_locked(db_path: Path, want: set) -> str:
     cache = _cache_path(db_path)
     old_doc = _read_cache(cache)
     old = (old_doc or {}).get("tables") or {}      # 控えが無い＝全部数える（初回と同じ）
+    # 取り込み済みで、まだ数え直していない表（mark_recount）。呼んだ人が誰でも、ここで数え直す
+    waiting = _recount_waiting(db_path)
+    want = set(want) | waiting
     # 測っている間に別の書き込みが入ったら、古い中身で控えを書かずに1回だけ測り直す
     # （取り込みが続いている最中に当たることがあり、1回の失敗で全部作り直しに落とさない）
     for _attempt in range(2):
@@ -3293,6 +3356,7 @@ def _refresh_profile_locked(db_path: Path, want: set) -> str:
         {"file": db_path.name, "key": key,
          "generated_at": datetime.now().isoformat(timespec="seconds"),
          "tables": tables}, ensure_ascii=False, default=str))
+    _recount_done(db_path, waiting)                # 数え直した分の印を消す（測り始めに読んだ分だけ）
     return "written"
 
 
@@ -3335,16 +3399,25 @@ def profile_db(db_path, force: bool = False) -> dict:
     """
     db_path = Path(db_path)
     cache = _cache_path(db_path)
+
+    def usable(data) -> bool:
+        # 印が合っていても、「数え直し待ち」の印が残っている間は最新とみなさない。
+        # 取り込みの確定 → 別の人の差分更新 → 印、の順になると、控えの印は合っているのに
+        # その表の値の分布だけ古い、という控えができる（印はそのあとで付く）。ここで弾かないと、
+        # DB が次に変わるまで古い内訳が出続ける
+        return (data is not None and data.get("key") == _profile_key(db_path)
+                and not _recount_waiting(db_path))
+
     if not force:
         data = _read_cache(cache)
-        if data is not None and data.get("key") == _profile_key(db_path):
+        if usable(data):
             return data
 
     # ここから直す。同時に何本も走らせない（待つ側は、先の1本の結果を控えから読む）
     with _profile_lock(db_path):
         if not force:
             data = _read_cache(cache)
-            if data is not None and data.get("key") == _profile_key(db_path):
+            if usable(data):
                 return data              # 待っている間に、別の1本が直し終えた
             if data is not None:
                 _refresh_profile_locked(db_path, set())
@@ -3356,6 +3429,7 @@ def profile_db(db_path, force: bool = False) -> dict:
 
 def _profile_db_locked(db_path, key: dict, cache) -> dict:
     """profile_db の本体（このDBについて1本だけ走る）。"""
+    waiting = _recount_waiting(db_path)            # 全部数えるので、書けたらこの分の印は消してよい
     conn = db.connect_ro(db_path)
     try:
         # 測っている間に書き込みがあったかを、差分更新と同じ見方（同じ接続で前後に読む data_version）で見る
@@ -3403,6 +3477,7 @@ def _profile_db_locked(db_path, key: dict, cache) -> dict:
         return profile
     config.PROFILE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     config.write_text_atomic(cache, json.dumps(profile, ensure_ascii=False, default=str))
+    _recount_done(db_path, waiting)
     return profile
 
 
@@ -5023,6 +5098,8 @@ def forget(db_path) -> None:
     p = Path(db_path)
     try:
         _cache_path(p).unlink(missing_ok=True)
+        # 控えが無くなれば次は全部数え直すので、「数え直し待ち」の印も要らない
+        _recount_path(p).unlink(missing_ok=True)
     except OSError as e:
         print(f"[catalog] キャッシュを消せませんでした: {e}")
     for key in [k for k in _TEXT_CACHE if k[1] == str(p)]:
@@ -5789,6 +5866,7 @@ import pandas as pd
 import yaml
 
 import config
+import reader                    # ファイルを読む部品（別のプロセスでも同じものを使うので別ファイル）
 
 # SQLiteの予約語のうち、テーブル名・列名に使われがちなもの
 _RESERVED = {
@@ -6151,8 +6229,8 @@ def _sheet_names_of(src) -> list[str]:
         raise ImportError_(f"Excelを開けませんでした: {e}") from e
 
 
-# CSVの文字コード。上から順に試す。
-CSV_ENCODINGS = ["utf-8-sig", "cp932", "utf-8", "shift_jis", "euc_jp"]
+# CSVの文字コード。上から順に試す（一覧は読む部品の側に置き、ここでも同じものを使う）。
+CSV_ENCODINGS = reader.CSV_ENCODINGS
 
 
 # --- アップロードされたファイル（サーバのフォルダには置かない） --------------------
@@ -6617,38 +6695,47 @@ def read_table(path: Path, sheet: str | None = None, header_row: int = 0,
 
     header_row は0始まり。見出しが2行目にあるなら 1 を渡す。
     delimiter は CSV/TSV/TXT 用。None なら .tsv はタブ、それ以外は自動判定。
+    読む中身は reader.read_frame（別のプロセスで先に読むときも同じものを通るので、
+    どこで読んでも取り込まれる中身は同じ）。ここは許可の確認と、理由の言い換えを受け持つ。
     """
     check_readable(path)
-    ext = path.suffix.lower()
     try:
-        if ext in (".xlsx", ".xlsm"):
-            df = pd.read_excel(path, sheet_name=sheet or 0, header=header_row,
-                               nrows=nrows, dtype=object)
-        else:
-            if path.stat().st_size == 0:
-                raise ImportError_(f"{path.name} の中身が空です（0バイト）。")
-            sep = delimiter if delimiter else ("\t" if ext == ".tsv" else None)
-            last = None
-            for enc in ([encoding] if encoding else CSV_ENCODINGS):
-                try:
-                    df = pd.read_csv(path, header=header_row, nrows=nrows, dtype=object,
-                                     sep=sep, engine="python", encoding=enc)
-                    break
-                except UnicodeDecodeError as e:
-                    last = e
-            else:
-                raise ImportError_(
-                    f"{path.name} の文字コードを判定できませんでした。テキスト（CSV）ではないか、"
-                    "壊れている可能性があります。UTF-8 か Shift_JIS で保存し直してください。"
-                    f"（{last}）")
-    except ImportError_:
-        raise
+        return reader.read_frame(path, sheet=sheet, header_row=header_row, encoding=encoding,
+                                 nrows=nrows, delimiter=delimiter)
+    except reader.ReadError as e:
+        raise ImportError_(str(e)) from e
     except Exception as e:
         raise ImportError_(_explain_read_error(e, path, sheet)) from e
 
-    if df.empty and not len(df.columns):
-        raise ImportError_(f"{path.name} の中身が空のようです（見出し行の指定を確認してください）。")
-    return df
+
+#: 読む用のプロセスの集まり（reader.Pool）。最初に使うときに作る。プロセスそのものは、
+#: 書き換わったファイルが複数あると分かったときに初めて起動する。
+_read_pool = None
+_read_pool_guard = threading.Lock()
+
+
+def read_pool():
+    """読む用のプロセスの集まり。使わない設定（config.IMPORT_READ_PARALLEL が 0）なら None。
+
+    数は CPU の数 − 1 までにする（アプリ本体の分を1つ残す。CPU が1つなら使わない）。
+    設定が途中で変わったら、前の集まりを閉じて作り直す。
+    """
+    global _read_pool
+    try:
+        size = max(0, min(int(config.IMPORT_READ_PARALLEL or 0), (os.cpu_count() or 1) - 1))
+        idle = max(0.0, float(config.IMPORT_READ_IDLE_SEC or 0))
+    except (TypeError, ValueError):
+        size, idle = 0, 0.0
+    with _read_pool_guard:
+        cur = _read_pool
+        if cur is not None and (cur.size, cur.idle_sec) != (size, idle):
+            cur.close()
+            cur = _read_pool = None
+        if cur is None and size > 0:
+            import atexit
+            cur = _read_pool = reader.Pool(size, idle)
+            atexit.register(cur.close)      # アプリが終わるときに、読む用のプロセスも終わらせる
+        return cur
 
 
 # =============================================================================
@@ -7638,7 +7725,7 @@ def _scraped_frame(job: dict, fetched: dict):
     return df, hit["name"]
 
 
-def _after_import(job: dict, res: dict) -> None:
+def _after_import(job: dict, res: dict, later: list | None = None) -> None:
     """取り込みが成功したら、表の一覧の控えをその場で差分更新する（取り込みの鍵の外で呼ぶ）。
 
     手動の取り込みと同じ扱い（触った表だけ値の分布を数え直す。本番で0.4秒＋その表の分）。
@@ -7646,25 +7733,63 @@ def _after_import(job: dict, res: dict) -> None:
     始まり、その間は控えが要る全員が待つことになる。
     取り込みの鍵（_jobs_lock）の中で呼ぶと、控えの鍵待ちのぶん定期実行とリアルタイム
     更新まで止まるので、鍵を離してから呼ぶ。失敗しても取り込みの結果は変えない。
+
+    later（リスト）を渡すと、その場では更新しない。表に「数え直し待ち」の印を付けて later に
+    積むだけにし、呼び出し側が最後に refresh_profiles(later) でまとめて1回更新する
+    （質問のときの取り込み直し。控えの更新は全部の表を読み直すので、取り込んだ表の数だけ
+    繰り返すと、朝のように多くの表が書き換わっているとき、それだけで長く待たせる）。
     """
     if not res.get("ok"):
         return
+    db_path = config.DATA_DIR / job["db_file"]
+    # 表名は import_dataframe が実際に書いた綴り（safe_name 後）に合わせる
+    table = importer.safe_name(str(job.get("table") or ""), table=True)
+    if later is not None:
+        try:
+            catalog.mark_recount(db_path, table)
+            later.append((db_path, ""))        # 印を付けた。最後の更新は印を見て数え直す
+        except Exception as e:
+            print(f"[jobs] 数え直し待ちの印を付けられませんでした（最後に名指しで数え直します）: {e}")
+            later.append((db_path, table))
+        return
     try:
-        # 表名は import_dataframe が実際に書いた綴り（safe_name 後）に合わせる
-        catalog.refresh_profile(config.DATA_DIR / job["db_file"],
-                                importer.safe_name(str(job.get("table") or ""), table=True))
+        catalog.refresh_profile(db_path, table)
     except Exception as e:
         print(f"[jobs] 表の一覧の更新に失敗しました（次に開いたときに直します）: {e}")
 
 
+def refresh_profiles(later: list) -> None:
+    """_after_import が later に積んだ分の、表の一覧の控えをまとめて1回更新する。
+
+    数え直す表は「数え直し待ち」の印で決まる（印を付けられなかった表だけ名指しする）。
+    待っている間に別の人の処理が数え直しを済ませていれば、控えを読むだけで終わる。
+    """
+    by_db: dict = {}
+    for db_path, table in later:
+        by_db.setdefault(db_path, set()).update({table} if table else ())
+    del later[:]
+    for db_path, tables in by_db.items():
+        try:
+            if tables:
+                catalog.refresh_profile(db_path, tables)
+            else:
+                catalog.profile_db(db_path)
+        except Exception as e:
+            print(f"[jobs] 表の一覧の更新に失敗しました（次に開いたときに直します）: {e}")
+
+
 def run_job(job: dict, kind: str = "auto", user: str | None = None,
-            fetched: dict | None = None) -> dict:
+            fetched: dict | None = None, later: list | None = None,
+            preread: dict | None = None) -> dict:
     """1ジョブを実行して、結果を定義ファイルに書き戻す。
 
     kind は履歴に残す実行のきっかけ。"auto"=スケジューラ、"job"=画面の「▶ 今すぐ更新」。
     fetched はスクレイピングの出力（importer.run_scraper の戻り）。渡されなければ
     ここで実行する。登録直後の初回は、画面で試した結果をそのまま渡して
     相手サイトへ2回取りに行かないようにする。
+    later と preread は、質問のときの取り込み直し（iter_refresh_realtime）だけが渡す。
+    later は控えの更新をあとでまとめるためのリスト（_after_import）、preread は
+    先に別のプロセスで読んでおいた中身（_preread_frame）。
 
     例外は投げず、結果を dict で返す（1本こけても他を止めないため）。
       {"ok": bool, "rows": int, "message": str, "degraded": [...]}
@@ -7680,10 +7805,10 @@ def run_job(job: dict, kind: str = "auto", user: str | None = None,
                         "message": "この取り込みは別のプロセス（cron など）で実行中です。"
                                    "終わるまで前回取り込んだ内容で答えます。"}
             try:
-                res = _run_job_locked(job, kind, user, fetched)
+                res = _run_job_locked(job, kind, user, fetched, preread=preread)
             finally:
                 _free_job_lock(lk)
-        _after_import(job, res)            # 鍵の外で（控えの更新で鍵を長く握らない）
+        _after_import(job, res, later)     # 鍵の外で（控えの更新で鍵を長く握らない）
         return res
 
     # スクレイピングはロックの外で走らせる。ロックを握ったまま数分待つと、
@@ -7705,15 +7830,36 @@ def run_job(job: dict, kind: str = "auto", user: str | None = None,
             fetched = {"error": f"想定外のエラー: {e}"}
         with _jobs_lock:
             res = _run_job_locked(job, kind, user, fetched, started)
-        _after_import(job, res)
+        _after_import(job, res, later)
         return res
     finally:
         with _scraping_lock:
             _scraping.discard(jid)
 
 
+def _preread_frame(preread: dict | None, stamp: str):
+    """先に別のプロセスで読んでおいた中身。使えなければ None（呼び出し側がその場で読む）。
+
+    使うのは「いま見た版と同じ版を、最後まで読めた」ときだけ。先に読んだあとでファイルが
+    変わっていた・読めなかった・読む用のプロセスが落ちた、はどれもその場で読み直す。
+    読めないときの文面と記録を、その場で読んだときと同じにするため（読む用のプロセスは
+    速くするためだけのもので、結果を変えない）。
+    """
+    if not preread or not stamp or preread.get("stamp") != stamp:
+        return None
+    try:
+        kind, value = preread["read"].result()
+    except Exception:
+        return None
+    if kind != "ok":
+        return None
+    preread["used"] = True
+    return value
+
+
 def _run_job_locked(job: dict, kind: str = "auto", user: str | None = None,
-                    fetched: dict | None = None, started=None) -> dict:
+                    fetched: dict | None = None, started=None,
+                    preread: dict | None = None) -> dict:
     started = started or datetime.now()
     result = {"ok": False, "rows": 0, "message": "", "degraded": []}
     removed = 0
@@ -7750,12 +7896,14 @@ def _run_job_locked(job: dict, kind: str = "auto", user: str | None = None,
             if not importer.is_allowed(path):
                 raise importer.ImportError_(
                     "取り込み元のファイルが見つかりません（移動・削除、または許可フォルダの設定変更）。")
-            df = importer.read_table(
-                path,
-                sheet=job.get("sheet") or None,
-                header_row=int(job.get("header_row") or 0),
-                delimiter=job.get("delimiter") or None,
-            )
+            df = _preread_frame(preread, stamp)    # 先に読んであれば（同じ版なら）それを使う
+            if df is None:
+                df = importer.read_table(
+                    path,
+                    sheet=job.get("sheet") or None,
+                    header_row=int(job.get("header_row") or 0),
+                    delimiter=job.get("delimiter") or None,
+                )
         cols = [dict(c) for c in (job.get("columns") or [])]
         if not cols:
             cols = importer.plan_columns(df)
@@ -7920,20 +8068,144 @@ def refresh_realtime(scope: list[dict]) -> list[dict]:
     return [rec for kind, rec in iter_refresh_realtime(scope) if kind == "done"]
 
 
+#: 先読みの台帳。(設定ID, 版) → (読み込みの受け皿, ファイルの大きさ)。
+#: 同じ版を2つの質問が同時に先読みしないため（後から来た質問は同じ読み込みを待つ）と、
+#: 先に読んでメモリに置く量を全体で抑えるため（個数は読む用のプロセスの数まで、
+#: 大きさの合計は config.IMPORT_READ_AHEAD_MB まで）。載せた質問が、取り込み終えたら外す。
+_ahead: dict = {}
+_ahead_lock = threading.Lock()
+
+
+class _ReadAhead:
+    """書き換わったファイルを、取り込む順番が来る前に別のプロセスで読んでおく（1回の質問に1つ）。
+
+    取り込みは1表ずつ「読む → 書く」の順で、時間がかかるのは読む部分。書き換わったファイルが
+    続いているときは、いまの表を取り込んでいる間に、後ろの表のファイルを読む用のプロセス
+    （importer.read_pool）に読ませておく。順番が来たら読み終えた中身を受け取って書くだけになる。
+
+    ・先読みは速くするためだけのもの。使うのは、順番が来たときに版が同じで、最後まで読めた
+      ものだけ（_preread_frame）。それ以外はいままでどおりその場で読む
+    ・書き換わったファイルが1つだけのときは何も起動しない（後ろに候補が無ければ頼まない）
+    ・読む用のプロセスの準備ができていないときも待たない（その場で読む。準備は裏で進む）
+    """
+
+    def __init__(self):
+        self.jobs: list = []
+        self.pos = 0                # 後ろをどこまで見たか（同じ設定のファイルを何度も調べない）
+        self.held: dict = {}        # 設定ID → {"stamp": 版, "read": 受け皿}。順番が来たら take で渡す
+        self.mine: set = set()      # この質問が台帳に載せた分（取り込み終えたら外す）
+        self.used = 0               # 先に読んだ中身を実際に使った数（ログ用）
+
+    @staticmethod
+    def _changed(job: dict) -> str:
+        """この設定がいま取り込み直しの対象なら、その版（iter_refresh_realtime と同じ見方）。"""
+        if is_scraper(job) or not job.get("id"):
+            return ""
+        stamp = _source_stamp(job)
+        if (not stamp or stamp == str(job.get("source_stamp") or "")
+                or _failed_recently(job, stamp)):
+            return ""
+        return stamp
+
+    def _ask(self, pool, job: dict, stamp: str):
+        """先読みを頼む。戻り値は 受け皿 / False（この設定は先読みしない）/ None（いまは空きが無い）。"""
+        try:
+            path = source_path(job)
+            size = int(stamp.rsplit(":", 1)[-1] or 0)
+            limit = float(config.IMPORT_READ_AHEAD_MB or 0) * 1024 * 1024
+            if size > limit:
+                return False               # 大きすぎる。メモリに置かず、順番が来てからその場で読む
+            importer.check_readable(path)  # 許可の外・大きすぎは、順番が来たときにいつもの文面で断る
+            args = {"path": str(path), "sheet": job.get("sheet") or None,
+                    "header_row": int(job.get("header_row") or 0),
+                    "delimiter": job.get("delimiter") or None}
+        except Exception:
+            return False
+        key = (str(job["id"]), stamp)
+        with _ahead_lock:
+            hit = _ahead.get(key)
+            if hit is not None:
+                return hit[0]              # 別の質問が同じ版を読んでいる。同じ読み込みを待つ
+            if (len(_ahead) >= pool.size
+                    or sum(v[1] for v in _ahead.values()) + size > limit):
+                return None
+            read = pool.ask(**args)
+            if read is None:
+                return None                # 準備のできたプロセスが無い（裏で起動が始まる）
+            _ahead[key] = (read, size)
+            self.mine.add(key)
+            return read
+
+    def look(self, i: int) -> None:
+        """i 番目を取り込む直前に呼ぶ。後ろの設定を順に見て、書き換わっているファイルを読ませておく。"""
+        pool = importer.read_pool()
+        if pool is None:
+            return
+        # 順番が過ぎたのに受け取られなかった分（その間にファイルが消えた等）は手放す
+        for jid in [k for k, v in self.held.items() if v["i"] < i]:
+            self.held.pop(jid, None)
+            self.release({"id": jid})
+        self.pos = max(self.pos, i + 1)
+        while self.pos < len(self.jobs) and len(self.held) < pool.size:
+            job = self.jobs[self.pos]
+            stamp = self._changed(job)
+            if stamp:
+                read = self._ask(pool, job, stamp)
+                if read is None:
+                    return                 # いまは頼めない。次の表の番でもう一度見る
+                if read is not False:
+                    self.held[str(job["id"])] = {"stamp": stamp, "read": read, "i": self.pos}
+            self.pos += 1
+
+    def take(self, job: dict) -> dict | None:
+        """この設定の先読み（無ければ None）。"""
+        return self.held.pop(str(job.get("id") or ""), None)
+
+    def release(self, job: dict | None = None, pre: dict | None = None) -> None:
+        """取り込み終えた設定の分（job を省くと全部）を台帳から外す。"""
+        if pre and pre.get("used"):
+            self.used += 1
+        jid = None if job is None else str(job.get("id") or "")
+        with _ahead_lock:
+            for key in [k for k in self.mine if jid is None or k[0] == jid]:
+                _ahead.pop(key, None)
+                self.mine.discard(key)
+
+    def close(self) -> None:
+        self.held.clear()
+        self.release()
+        if self.used:
+            print(f"[realtime] {self.used}個のファイルを、順番が来る前に別のプロセスで読んでおきました。")
+
+
 def iter_refresh_realtime(scope: list[dict]):
     """refresh_realtime の本体。取り込み直しを始める前に ("start", (ジョブ, 理由)) を、
-    終わるごとに ("done", 記録) を yield する。逐次表示が「いま何をしているか」を画面に出すために分けた。"""
+    終わるごとに ("done", 記録) を yield する。逐次表示が「いま何をしているか」を画面に出すために分けた。
+
+    表の一覧の控えの更新は、取り込んだ表ごとではなく、全部終わってからまとめて1回行う
+    （途中で止められても・失敗しても、取り込めた分の更新は必ず行う）。
+    """
     if not scope:
         return
+    later: list = []                 # 取り込んだ表（控えの更新をまとめるため。_after_import が積む）
+    ahead = _ReadAhead()             # 書き換わったファイルの先読み
+    try:
+        yield from _iter_refresh_realtime(scope, later, ahead)
+    finally:
+        ahead.close()
+        refresh_profiles(later)
+
+
+def _iter_refresh_realtime(scope: list[dict], later: list, ahead: _ReadAhead):
     wanted = {str(s.get("name") or Path(s["path"]).name) for s in scope}
     # 表まで指定されていれば、その表の設定だけを見る（SQLガードも同じ表しか通さないので
     # 外の表を追随させても読めない。ロボット実行は自分が使う表だけを渡してくる）
     wanted_tables = {t for s in scope for t in (s.get("tables") or [])}
-    for job in realtime_jobs():
-        if job.get("db_file") not in wanted:
-            continue
-        if wanted_tables and job.get("table") not in wanted_tables:
-            continue
+    todo = [job for job in realtime_jobs()
+            if job.get("db_file") in wanted
+            and (not wanted_tables or job.get("table") in wanted_tables)]
+    ahead.jobs = todo
+    for i, job in enumerate(todo):
         if is_scraper(job):
             # 「変わったか」は取りに行くまで分からない。前回の実行（成功・失敗とも）から
             # 最小間隔が経っていれば取り直し、経っていなければ前回の内容で答える。
@@ -7943,7 +8215,7 @@ def iter_refresh_realtime(scope: list[dict]):
                 continue
             yield ("start", (job, "スクレイピング。最長"
                              f"{int(job.get('scrape_timeout_sec') or importer.scrape_defaults()[0])}秒"))
-            res = run_job(job, kind="realtime")
+            res = run_job(job, kind="realtime", later=later)
             if res.get("skipped"):
                 continue                   # 別の質問が取得中。終われば次の質問から効く
             yield ("done", {"job": job.get("name") or job.get("table"), "ok": res.get("ok"),
@@ -7988,8 +8260,13 @@ def iter_refresh_realtime(scope: list[dict]):
             continue                       # 変わっていない
         # 版の記録（取り込んだ版・失敗した版）は run_job 側が鍵の中で行う。
         # 失敗した版は、ファイルが変わるまで再挑戦しない
+        ahead.look(i)                  # この表を取り込んでいる間に、後ろの書き換わったファイルを読ませておく
         yield ("start", (job, "ファイルが更新されていました"))
-        res = run_job(job, kind="realtime")
+        pre = ahead.take(job)
+        try:
+            res = run_job(job, kind="realtime", later=later, preread=pre)
+        finally:
+            ahead.release(job, pre)
         if res.get("skipped"):
             continue                   # 鍵を待つ間に、別の質問が同じ版を取り込み終えていた（または失敗済み）
         yield ("done", {"job": job.get("name") or job.get("table"), "ok": res.get("ok"),

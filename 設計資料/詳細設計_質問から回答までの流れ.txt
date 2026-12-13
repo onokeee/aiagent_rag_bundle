@@ -44,6 +44,7 @@
 - `brain.py` … `llm`（クライアント・システムプロンプト・履歴切り詰め・API呼び出し）、`tools`（ツール定義/dispatch）、`models`（モデル選択・文脈量）、`rag`、`results`
 - `config.py` … env 由来の設定値
 - `auth.py` … `User`（`username / display_name / groups / is_admin`）
+- `reader.py` … ファイル（Excel / CSV）を読む部品（2026-12-13 追加。取り込み直しのときに別のプロセスでも使う）
 
 以下、すべてコードで確認した内容のみを記す。行番号は `ファイル:行`。
 
@@ -212,6 +213,7 @@ return _reply(chat, before)          # _persist → {"ok":True,"items":_web_log(
 #### 3.2 `_realtime_refresh(scope)`（core.py:8520-8532）
 
 - `jobs.refresh_realtime(scope)`（core.py:6416）: `realtime_jobs()` のうち `db_file` がスコープ内かつ `table` がスコープの `tables` に含まれるものを取り込み直す。スクレイパー型は前回実行から `scrape_wait_minutes(job)`（`scrape_interval_minutes`、未設定なら `importer.scrape_defaults()[1]`＝`config.SCRAPER_MIN_INTERVAL_MIN` env 既定 30 分）経っていなければスキップ。結果を `[realtime] OK/NG db/table: message` で print。例外は握って print（質問は止めない）。
+- 2026-12-13 の変更（結果は変えずに速くする）: (1) 取り込んだ表ごとに行っていた表の一覧の控えの更新（`catalog.refresh_profile`）を、全部の取り込みが終わってからの1回にまとめた。取り込んだ表には「数え直し待ち」の印（`data/.profile_cache/<DB名>.recount.json`）を付け、その間に別の処理が控えを更新しても、その表の値の分布は必ず数え直す。(2) 書き換わったファイルが続いているときは、順番が来る前に別のプロセス（`reader.py --serve`。最大 `config.IMPORT_READ_PARALLEL` = 4）で読んでおく。使うのは順番が来たときに版が同じで最後まで読めたものだけで、それ以外はその場で読む。
 
 ---
 
