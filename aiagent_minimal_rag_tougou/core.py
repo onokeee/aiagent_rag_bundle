@@ -18519,9 +18519,13 @@ def _manage_view() -> dict:
             info = importer.table_info(f, t, js[0].get("timestamp_column") if js else None)
             tables.append({**info, "jobs": [_job_row(j) for j in js]})
         st = f.stat()
+        try:
+            n_views = len(importer.list_views(f))      # ビューは tables に入れない（実体が無い）。数だけ別に出す
+        except (sqlite3.Error, OSError):
+            n_views = 0
         dbs.append({"name": f.name, "size": st.st_size,
                     "mtime": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
-                    "tables": tables})
+                    "tables": tables, "n_views": n_views})
 
     orphans = [_job_row(j) for key, js in by_target.items() if key not in used for j in js]
     return {"dbs": dbs, "orphans": orphans, "locked": _locked_tables(),

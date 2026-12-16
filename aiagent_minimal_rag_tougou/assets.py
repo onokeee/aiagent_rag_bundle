@@ -341,7 +341,10 @@ TEMPLATES = {
     <details class="acc acc--group" data-group="{{ g.key }}">
       <summary>
         <strong>{{ g.key }}</strong>
-        <span class="muted small">{{ g.tables|length }}テーブル</span>
+        {# テーブルとビューは別々に数える（ビューは実体を持たないので、テーブルの数に入れない） #}
+        {% set n_views = g.tables|selectattr('is_view')|list|length %}
+        {% set n_tables = g.tables|length - n_views %}
+        <span class="muted small">{% if n_tables or not n_views %}{{ n_tables }}テーブル{% endif %}{% if n_tables and n_views %}・{% endif %}{% if n_views %}{{ n_views }}ビュー{% endif %}</span>
         {% if g.memo %}<span class="badge badge--ok">メモあり</span>{% endif %}
       </summary>
       <div class="acc__body">
@@ -370,7 +373,7 @@ TEMPLATES = {
         </div>
     {% endif %}
     {% for t in g.tables %}
-    <details class="acc" data-table="{{ t.name }}">
+    <details class="acc" data-table="{{ t.name }}"{% if t.is_view %} data-isview="1"{% endif %}>
       <summary>
         {# 種類のアイコン（格子＝表、重なった紙＝ビュー）。マイエージェントのサイドバー・ER図と同じ #}
         <span class="dbpick__kind" title="{{ 'ビュー（保存したSELECT）' if t.is_view else 'テーブル' }}">{{ icon('view' if t.is_view else 'table', 'icon--sm') }}</span>
@@ -3564,6 +3567,14 @@ function icon(name, cls = '') {
     return svg;
 }
 
+/** 「6テーブル・1ビュー」の形。ビューが無ければ「6テーブル」、ビューだけなら「1ビュー」（ビューはテーブルの数に入れない）。 */
+function tableCountLabel(nTables, nViews) {
+    const parts = [];
+    if (nTables || !nViews) parts.push(`${nTables}テーブル`);
+    if (nViews) parts.push(`${nViews}ビュー`);
+    return parts.join('・');
+}
+
 function el(tag, attrs = {}, ...children) {
     const node = document.createElement(tag);
     for (const [k, v] of Object.entries(attrs)) {
@@ -5944,12 +5955,14 @@ function dropTableFromView(name, stamps, groups) {
     acc?.remove();
     let groupGone = null;
     if (group) {
-        const left = $$('details.acc[data-table]:not(.t-manage)', group).length;
+        const rest = $$('details.acc[data-table]:not(.t-manage)', group);
+        const left = rest.length;
         if (!left) {
             groupGone = group.dataset.group || null;
             group.remove();                      // 中身が空になったまとまりは畳んで消す
         } else {
-            $('summary .muted', group).textContent = `${left}テーブル`;
+            const nViews = rest.filter(a => a.dataset.isview === '1').length;
+            $('summary .muted', group).textContent = tableCountLabel(left - nViews, nViews);
         }
     }
     // カタログの控えとER図からも取り除く（用語の置き場所・参照・図に残らないように）
@@ -8688,7 +8701,7 @@ async function loadManage(force) {
     // DB情報の行: サイズ・更新日・削除ボタン
     const info = $('#dbManageInfo');
     if (info && d) {
-        info.textContent = `${d.tables.length}テーブル ・ `
+        info.textContent = `${tableCountLabel(d.tables.length, d.n_views || 0)} ・ `
             + `${((d.size || 0) / 1024).toLocaleString(undefined, { maximumFractionDigits: 0 })} KB`
             + ` ・ 更新 ${d.mtime || '―'}`;
     }
@@ -8855,7 +8868,8 @@ function applyTableFilter() {
     const info = $('#tblFilterInfo');
     if (q || missingOnly) {
         info.classList.remove('hidden');
-        info.textContent = `${accs.length}テーブル中 ${shown}件を表示`;
+        const nViews = accs.filter(a => a.dataset.isview === '1').length;
+        info.textContent = `${tableCountLabel(accs.length - nViews, nViews)}中 ${shown}件を表示`;
     } else {
         info.classList.add('hidden');
     }
