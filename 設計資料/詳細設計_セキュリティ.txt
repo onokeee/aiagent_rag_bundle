@@ -286,7 +286,7 @@ rows = cur.fetchmany(max_rows + 1); truncated = len(rows) > max_rows; rows = [tu
 
 - 対応表 `known` は `alias.table`（必ず引ける）と `table` 単独（複数DBで曖昧なら除外）。
 - 表の総数 `total <= 8` → `None`（絞らない）。
-- LLM 呼び出し: `_ROUTE_TABLE_SYSTEM` + カード（`db_text_cached(..., full=False)`）+ 直前3件の質問、`temperature=0, max_tokens=300`。応答から `\[.*?\]` を JSON として読む。例外・`"*"` を含む・空 → `None`。
+- LLM 呼び出し: `_ROUTE_TABLE_SYSTEM` + カード（`db_text_cached(..., full=False)`）+ 直前3件の質問、`temperature=0`（出力の上限は付けない。2026-12-16 に `max_tokens=300` を外した）。応答から `\[.*?\]` を JSON として読む。例外・`"*"` を含む・空 → `None`。
 - 戻り値 `{DBファイル名: [表名...]}`。
 - `expand_tables_by_relations(picked, scope)`（13213-13252）: `.meta.yaml` の `relationships` を `from → to` の1ホップだけ（元の選択のスナップショットに対して）足す。
 

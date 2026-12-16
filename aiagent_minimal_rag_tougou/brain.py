@@ -14248,7 +14248,14 @@ def route_tables(question: str, scope: list[dict],
             model=default_model() or config.OPENAI_MODEL,
             messages=[{"role": "system", "content": _ROUTE_TABLE_SYSTEM},
                       {"role": "user", "content": f"{cards}\n\n{chr(10).join(ask)}"}],
-            temperature=0, max_tokens=300,
+            # 出力の上限は付けない（2026-12-16 に、付けていた 300 を外した）。害のほうが大きかった:
+            # 1) 上限の古い書き方を断るモデルでは、直した値（300）が「そのモデルの作法」として覚えられ、
+            #    同じモデルの回答すべてに付いていた（管理者が決めた回答の上限も 300 に置き換わる）
+            # 2) 表をたくさん選ぶ返事が上限で切れると、配列が閉じないので「選べなかった」扱いになり、
+            #    失敗としても数えずに、黙って絞らなくなる
+            # 3) 考えてから答えるモデルは、考える分も上限に数える
+            # 返事からは配列の部分しか拾わないので、長い返事が来ても動きは変わらない
+            temperature=0,
         )
         m = re.search(r"\[.*?\]", resp.choices[0].message.content or "", re.DOTALL)
         picked = json.loads(m.group(0)) if m else []

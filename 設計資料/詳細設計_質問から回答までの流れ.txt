@@ -202,7 +202,7 @@ return _reply(chat, before)          # _persist → {"ok":True,"items":_web_log(
 - `total`（全テーブル数）`<= 8` → `None`（絞る意味がない）。
 - `cards = "\n".join(db_text_cached(alias, path, tables, full=False))`（要約版カタログ）。
 - `ask`: 直近 `history[-3:]` を `（直前の質問: …）`、最後に `今回の質問: {question}`。
-- `_create(model=config.OPENAI_MODEL, messages=[{"role":"system","content":_ROUTE_TABLE_SYSTEM},{"role":"user","content": cards + "\n\n" + ask}], temperature=0, max_tokens=300)`。`config.OPENAI_MODEL` は config.py:249 で **ハードコード `"gpt-5.6-sol"`**（env では設定しない）。`_ROUTE_TABLE_SYSTEM`（brain.py:13133）は「JSON 配列 `["alias.table", ...]` だけを出力、迷ったら含める、全部要る/判断できないときは `["*"]`」。
+- `_create(model=config.OPENAI_MODEL, messages=[{"role":"system","content":_ROUTE_TABLE_SYSTEM},{"role":"user","content": cards + "\n\n" + ask}], temperature=0)`。出力の上限は付けない（2026-12-16 に `max_tokens=300` を外した。上限の古い書き方を断るモデルでは、直した値 300 がそのモデルの作法として覚えられ、同じモデルの回答すべてに付いていたため）。`config.OPENAI_MODEL` は config.py:249 で **ハードコード `"gpt-5.6-sol"`**（env では設定しない）。`_ROUTE_TABLE_SYSTEM`（brain.py:13133）は「JSON 配列 `["alias.table", ...]` だけを出力、迷ったら含める、全部要る/判断できないときは `["*"]`」。
 - 応答から `re.search(r"\[.*?\]", content, re.DOTALL)` → `json.loads`。例外は print して `None`。`"*"` を含めば `None`。各要素を `known` で引き `{db_name: sorted(tables)}`。1件も引けなければ `None`。
 
 ##### 3.1.2 `llm.expand_tables_by_relations(picked, scope)`（brain.py:13213-13253）
