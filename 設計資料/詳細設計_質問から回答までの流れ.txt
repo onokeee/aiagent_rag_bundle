@@ -202,7 +202,7 @@ return _reply(chat, before)          # _persist → {"ok":True,"items":_web_log(
 - `total`（全テーブル数）`<= 8` → `None`（絞る意味がない）。
 - `cards = "\n".join(db_text_cached(alias, path, tables, full=False))`（要約版カタログ）。
 - `ask`: 直近 `history[-3:]` を `（直前の質問: …）`、最後に `今回の質問: {question}`。
-- `_create(model=config.OPENAI_MODEL, messages=[{"role":"system","content":_ROUTE_TABLE_SYSTEM},{"role":"user","content": cards + "\n\n" + ask}], temperature=0)`。出力の上限は付けない（2026-12-16 に `max_tokens=300` を外した。上限の古い書き方を断るモデルでは、直した値 300 がそのモデルの作法として覚えられ、同じモデルの回答すべてに付いていたため）。`config.OPENAI_MODEL` は config.py:249 で **ハードコード `"gpt-5.6-sol"`**（env では設定しない）。`_ROUTE_TABLE_SYSTEM`（brain.py:13133）は「JSON 配列 `["alias.table", ...]` だけを出力、迷ったら含める、全部要る/判断できないときは `["*"]`」。
+- `_create(model=default_model() or config.OPENAI_MODEL, messages=[{"role":"system","content":_ROUTE_TABLE_SYSTEM},{"role":"user","content": cards + "\n\n" + ask}], temperature=0)`。出力の上限は付けない（2026-12-16 に `max_tokens=300` を外した。上限の古い書き方を断るモデルでは、直した値 300 がそのモデルの作法として覚えられ、同じモデルの回答すべてに付いていたため）。`default_model()` は管理者が「モデル設定」画面で決めた既定（`model_settings.yaml` の `default`）。保存していなければ `config.OPENAI_MODEL`（config.py:292 の直書き `"gpt-5.6-sol"`。env では設定しない）。利用者が選んだモデルではない。`_ROUTE_TABLE_SYSTEM`（brain.py:13133）は「JSON 配列 `["alias.table", ...]` だけを出力、迷ったら含める、全部要る/判断できないときは `["*"]`」。
 - 応答から `re.search(r"\[.*?\]", content, re.DOTALL)` → `json.loads`。例外は print して `None`。`"*"` を含めば `None`。各要素を `known` で引き `{db_name: sorted(tables)}`。1件も引けなければ `None`。
 
 ##### 3.1.2 `llm.expand_tables_by_relations(picked, scope)`（brain.py:13213-13253）
@@ -438,7 +438,7 @@ return _reply(chat, before)          # _persist → {"ok":True,"items":_web_log(
 |---|---|---|---|
 | `OPENAI_BASE_URL` | `OPENAI_BASE_URL` | `""` | `+ /chat/completions` がチャット URL の初期値（画面保存値が優先） |
 | `OPENAI_API_KEY` | `OPENAI_API_KEY` | `""` | API キー初期値（画面保存値が優先） |
-| `OPENAI_MODEL` | （env 不可・固定） | `"gpt-5.6-sol"` | 既定モデル／表ルーター・下書き用モデル |
+| `OPENAI_MODEL` | （env 不可・固定） | `"gpt-5.6-sol"` | 画面で既定を決めていないときの既定モデル（表ルーターはこの既定で呼ぶ）／下書き用モデル |
 | `OPENAI_MODELS` | `OPENAI_MODELS` | `[]` | プルダウン候補（`;`/`,` 区切り） |
 | `OPENAI_VISION_MODELS` | `OPENAI_VISION_MODELS` | `gpt-4o;gpt-4.1;gpt-5;o4;sol;vision` | 画像対応判定（部分一致） |
 | `MODEL_SETTINGS_FILE` | `MODEL_SETTINGS_FILE` | `data/model_settings.yaml` | 管理者のモデル設定 |
@@ -479,7 +479,7 @@ return _reply(chat, before)          # _persist → {"ok":True,"items":_web_log(
       3 _load_current(_hold_chat, chats.load_chat)
       4 _images_from + models.is_vision
       5 messages += user_message; drop_old_images; render_log += user; _persist (id採番・session.chat_id)
-      6 _auto_scope: build_scope → excluded_tables → SCOPE_MODE → inline_limit_for/inline_length → route_tables(LLM, OPENAI_MODEL) → table_names ピン留め → expand_tables_by_relations
+      6 _auto_scope: build_scope → excluded_tables → SCOPE_MODE → inline_limit_for/inline_length → route_tables(LLM, 管理者が決めた既定のモデル) → table_names ピン留め → expand_tables_by_relations
       7 空スコープ & !rag_available → 400
       8 _realtime_refresh(jobs.refresh_realtime)
       9 messages[0] = system(build_system_prompt(scope, admin, model, memory_prompt))
@@ -505,7 +505,7 @@ return _reply(chat, before)          # _persist → {"ok":True,"items":_web_log(
 |---|---|---|---|---|
 | `OPENAI_BASE_URL` | `OPENAI_BASE_URL` | `""` | config.py:240 | 接続先の初期値（「モデル設定」画面の保存値が優先。実参照は `models.llm_chat_url()` brain.py:2100） |
 | `OPENAI_API_KEY` | `OPENAI_API_KEY` | `""` | config.py:243 | API キー初期値（同上、実参照は `models.llm_api_key()` brain.py:2076） |
-| `OPENAI_MODEL` | （env なし・コード直書き） | `"gpt-5.6-sol"` | config.py:249 | 画面で既定を決めていないときのチャット既定モデル、および裏方処理（表ルーター・AI下書き・パーソナライズ）のモデル |
+| `OPENAI_MODEL` | （env なし・コード直書き） | `"gpt-5.6-sol"` | config.py:292 | 画面で既定を決めていないときの既定モデル（チャットの既定と表ルーターが使う）、および AI下書きのモデル。パーソナライズの書き直しは別（管理者の決めごと > 回答に使ったモデル） |
 | `OPENAI_TEMPERATURE` | `OPENAI_TEMPERATURE` | `0`（float） | config.py:273 | 全チャット呼び出しの temperature |
 | `OPENAI_TOP_P` | `OPENAI_TOP_P` | `None`（未設定なら送らない） | config.py:274-275 | |
 | `OPENAI_MAX_TOKENS` | `OPENAI_MAX_TOKENS` | `None`（未設定なら送らない） | config.py:276-277 | |
@@ -970,7 +970,7 @@ return Response(stream_with_context(generate()), mimetype="text/event-stream",
 - help.html 第5部の kind 一覧に `gap`（brain.py:12366）が無い。
 - `_fs_put` に TTL は無い（件数上限 200 のみ、core.py:7292-7310）。「所有者一致でしか読めない」は `_fs_get` で正しい。
 - `chat_stream` は `tool_defs=[]` でも `tools=[]` を送る（`chat()` はキーを落とす）。`_stream_advance` は常に `build_tools` の結果を渡すため、全ツールを無効化した環境では空配列が送られる。
-- `OPENAI_MODEL` は env ではなく config.py:249 の直書き（`"gpt-5.6-sol"`）。実際のチャットモデルは `models.current(user)`。
+- `OPENAI_MODEL` は env ではなく config.py:292 の直書き（`"gpt-5.6-sol"`）。実際のチャットモデルは `models.current(user)`。
 - `_create` の最終行（brain.py:13136）は修正 4 回を使い切った後の追加の 1 投で、そこで出た例外は処理されず上へ上がる。
 
 ## ツール実行（tools.dispatch ～ 結果の描画）— 詳細設計の素材
