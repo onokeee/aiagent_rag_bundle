@@ -1172,11 +1172,43 @@ def _expired(summary: dict) -> bool:
     return (datetime.now() - used).days > config.CHAT_HISTORY_DAYS
 
 
+def is_robot_run(summary: dict) -> bool:
+    """マイロボットの実行結果の会話か。
+
+    実行のときに付ける印（robot＝ロボットの id）で見る。印を付ける前（2026-12-16 より前）の
+    実行結果は、題の先頭の 🤖 で見分ける（実行結果の題は必ず「🤖 名前 月/日 時:分」）。
+    """
+    return bool(summary.get("robot")) or str(summary.get("title") or "").startswith("🤖")
+
+
+def _kept_for_robots(user) -> set | None:
+    """マイロボットの元になった会話の id。ロボットが登録されている間は、自動では消さない。
+
+    カードの「元の会話」から開いて、どういうやり取りで作ったロボットかを確かめるため。
+    robots.json が読めないときは None（どれが元の会話か分からない）。呼ぶ側はそのとき何も消さない
+    （消した会話は戻せない。読めるようになれば、次の回にいつもどおり片付く）。
+    """
+    try:
+        items, broken = _robots_read(user)
+    except Exception as e:
+        print(f"[chats] マイロボットの一覧を読めませんでした（会話の自動削除を見送ります）: {e}")
+        return None
+    if broken:
+        print(f"[chats] マイロボットの一覧が壊れています（会話の自動削除を見送ります・{_key_label(user)}）")
+        return None
+    return {str(r.get("from_chat")) for r in items if r.get("from_chat")}
+
+
 def _drop_expired(user, items: list[dict]) -> list[dict]:
-    """期限切れの会話を実体ごと消して、残ったぶんを返す。"""
+    """期限切れの会話を実体ごと消して、残ったぶんを返す。マイロボットの元になった会話は消さない。"""
+    if not any(_expired(c) for c in items):
+        return list(items)                 # ふだんはここで帰る（ロボットの一覧を読まない）
+    kept_ids = _kept_for_robots(user)
+    if kept_ids is None:
+        return list(items)
     keep, gone = [], 0
     for c in items:
-        if _expired(c):
+        if _expired(c) and c.get("id") not in kept_ids:
             f = _chat_file(user, c.get("id", ""))
             if f.exists():
                 f.unlink()
@@ -1227,7 +1259,7 @@ def list_chats(user) -> list[dict]:
 
 
 def _summary(chat: dict) -> dict:
-    return {
+    out = {
         "id": chat.get("id"),
         "title": chat.get("title") or "（無題）",
         "created_at": chat.get("created_at") or "",
@@ -1235,6 +1267,37 @@ def _summary(chat: dict) -> dict:
         "db_names": list(chat.get("db_names") or []),
         "n_turns": sum(1 for m in (chat.get("messages") or []) if m.get("role") == "user"),
     }
+    if chat.get("robot"):
+        out["robot"] = str(chat["robot"])      # マイロボットの実行結果（どのロボットの結果か）
+    return out
+
+
+def _trim_to_limit(user, items: list[dict]) -> list[dict]:
+    """上限を超えた古い会話を実体ごと消して、残ったぶんを返す（items は新しい順）。
+
+    ふつうの会話と、マイロボットの実行結果の会話は別々に数える（それぞれ CHAT_HISTORY_LIMIT 件まで）。
+    いっしょに数えると、定期実行のロボットが1つあるだけで結果の会話が上限を使い切り、
+    ふつうの会話が押し出されて消える（6時間ごとなら約25日で100件）。
+    マイロボットの元になった会話は数に入れず、消さない（_kept_for_robots）。
+    """
+    kept_ids = _kept_for_robots(user)
+    if kept_ids is None:
+        return items
+    counts = {True: 0, False: 0}
+    out = []
+    for c in items:
+        if c.get("id") in kept_ids:
+            out.append(c)
+            continue
+        kind = is_robot_run(c)
+        counts[kind] += 1
+        if counts[kind] <= config.CHAT_HISTORY_LIMIT:
+            out.append(c)
+            continue
+        f = _chat_file(user, c.get("id", ""))
+        if f.exists():
+            f.unlink()
+    return out
 
 
 def _save_index(user, items: list[dict]) -> None:
@@ -1247,12 +1310,9 @@ def _upsert_index(user, summary: dict) -> list[dict]:
         items.insert(0, summary)
         items.sort(key=lambda c: c.get("updated_at") or "", reverse=True)
 
-        # 上限を超えた古い会話は実体ごと削除
-        for old in items[config.CHAT_HISTORY_LIMIT:]:
-            f = _chat_file(user, old.get("id", ""))
-            if f.exists():
-                f.unlink()
-        items = items[:config.CHAT_HISTORY_LIMIT]
+        # 上限を超えた古い会話は実体ごと削除（ふつうの会話と、ロボットの実行結果は別々に数える）
+        if len(items) > config.CHAT_HISTORY_LIMIT:
+            items = _trim_to_limit(user, items)
         _save_index(user, items)
         return items
 
@@ -1364,8 +1424,11 @@ def is_deleted(user, chat_id: str) -> bool:
 
 def save_chat(user, chat_id: str, messages: list[dict], render_log: list[dict],
               db_names=None, tables=None, title: str = "", created_at: str = "",
-              table_names=None) -> dict:
-    """会話を保存し、一覧用の要約を返す。"""
+              table_names=None, robot: str = "") -> dict:
+    """会話を保存し、一覧用の要約を返す。
+
+    robot … マイロボットの実行結果の会話なら、そのロボットの id（履歴で見分けるための印）。
+    """
     if is_deleted(user, chat_id):
         # 回答の途中で削除された会話。書き戻すと画面上で復活してしまう
         print(f"[chats] 削除済みの会話 {chat_id} は保存しません。")
@@ -1385,6 +1448,8 @@ def save_chat(user, chat_id: str, messages: list[dict], render_log: list[dict],
             [m for m in (messages or []) if m.get("role") != "system"]),
         "render_log": [_encode_item(i) for i in (render_log or [])],
     }
+    if robot:
+        chat["robot"] = str(robot)
     _write_json(_chat_file(user, chat_id), chat)
     summary = _summary(chat)
     _upsert_index(user, summary)
@@ -9898,7 +9963,7 @@ def chat_index():
         data=data,
         knowledge=knowledge_prefs_payload(),
         chat_id=session.get("chat_id"),
-        history=chats.list_chats(g.user),
+        history=_history_rows(g.user),
         folder_out=importer.output_dir_status()["ok"],
         memory=memory_payload(g.user),
         robot_sched_vocab=_robot_sched_vocab(),
@@ -10100,7 +10165,9 @@ def _persist(chat: dict) -> dict:
         g.user, chat["id"], chat["messages"], chat["render_log"],
         db_names=chat["db_names"], tables={},
         table_names=chat.get("table_names") or [],
-        title=chat.get("title") or "", created_at=chat.get("created_at") or "")
+        title=chat.get("title") or "", created_at=chat.get("created_at") or "",
+        # マイロボットの実行結果の印。続けて質問しても残す（読み込んだ会話に入っているので、そのまま渡る）
+        robot=str(chat.get("robot") or ""))
     if saved.get("deleted"):
         # 処理の途中で（別のタブから）消された会話。書き戻されず、開いている会話にもしない
         if session.get("chat_id") == chat["id"]:
@@ -10171,10 +10238,22 @@ def _web_log(render_log: list[dict], start: int = 0) -> list[dict]:
     return out
 
 
+def _history_rows(user) -> list[dict]:
+    """サイドバーの「会話の履歴」に出す形。
+
+    robot … マイロボットの実行結果の会話（「ロボットの実行結果を表示しない」で隠せる）
+    keep  … マイロボットの元になった会話（自動では消えない。自分で消す前に、そのことを伝える）
+    """
+    items = chats.list_chats(user)
+    kept = (chats._kept_for_robots(user) or set()) if items else set()
+    return [{**c, "label": chats.label(c), "robot": chats.is_robot_run(c), "keep": c.get("id") in kept}
+            for c in items]
+
+
 @bp_chat.get("/api/history", endpoint="history")
 @login_required
 def chat_history():
-    return jsonify({"chats": [{**c, "label": chats.label(c)} for c in chats.list_chats(g.user)],
+    return jsonify({"chats": _history_rows(g.user),
                     "current": session.get("chat_id")})
 
 
@@ -13278,7 +13357,7 @@ def _robot_missing_tables(robot: dict) -> list[str]:
     ふつうに動くロボットが「改名・削除された可能性」と言われて止まってしまう。
     本当に無ければ、このあとのSQLの実行で分かる。
     """
-    want = list(robot.get("tables") or [])
+    want = _robot_live_tables(robot)       # 飛ばす行だけが使う表は見ない（その表が消えていても、残りは動く）
     if not want:
         return []
     have: set = set()
@@ -13415,12 +13494,14 @@ def _robot_run(robot: dict, values: dict, test: dict | None = None) -> tuple[dic
                       else f"🤖 {robot.get('name')} {datetime.now():%m/%d %H:%M}"),
             "messages": [llm.user_message(text)],
             "render_log": [{"role": "user", "kind": "text", "content": text,
-                            "at": chats.now()}]}
+                            "at": chats.now()}],
+            # 実行結果の会話の印（履歴で隠せる・ふつうの会話とは別に数える）
+            "robot": str(robot.get("id") or "robot")}
     _persist(chat)
     # 質問と同じく、実行前に元ファイルへ追随させる。ただし対象はこのロボットが使う表だけ
     # （無関係な表のスクレイピングまで待たされないように）。表を使わない手順だけなら何もしない。
     # 使う表がビューなら、その元の表も追随させる（jobs 側が足す。used にはビューの名前しか無い）
-    used = set(robot.get("tables") or [])
+    used = set(_robot_live_tables(robot))
     if used:
         _realtime_refresh([dict(s, tables=[t for t in s.get("tables") or [] if t in used])
                            for s in scope])
@@ -13430,7 +13511,10 @@ def _robot_run(robot: dict, values: dict, test: dict | None = None) -> tuple[dic
     steps = robot.get("steps") or []
     data_table = None                     # データを出した手順の、最後の表（本文に付ける用）
     timings: list[dict] = []              # 手順ごとの所要時間（試運転で負荷を見る）
+    skipped = sum(1 for s in steps if s.get("off"))
     for i, step in enumerate(steps, 1):
+        if step.get("off"):
+            continue                      # カードでチェックを外した行の手順は飛ばす（番号は詰めない＝詳細の「手順N」と合う）
         label = TOOL_LABELS.get(step.get("name"), step.get("name"))
         try:
             args = _robot_fill(step.get("arguments") or {}, holes, values, idmap, now, prev)
@@ -13490,7 +13574,8 @@ def _robot_run(robot: dict, values: dict, test: dict | None = None) -> tuple[dic
         # この手順が返した result_id を、登録時のものと出てきた順で対応付ける
         for old, new in zip(_as_ids(step.get("produced")), _robot_result_ids(data)):
             idmap[old] = new
-    final = (f"マイロボット「{robot.get('name')}」の {len(steps)} 手順を実行しました。"
+    final = (f"マイロボット「{robot.get('name')}」の {len(steps) - skipped} 手順を実行しました。"
+             + (f"（{skipped} 手順は飛ばす設定です）" if skipped else "")
              if ok else f"⚠ {message}（それより前の手順の結果は上に出ています）")
     if test:
         final += "\n所要時間: " + _robot_timings_text(timings)
@@ -14317,6 +14402,106 @@ def _robot_arg_strings(v) -> list[str]:
     return []
 
 
+def _robot_step_rows(steps: list) -> list:
+    """手順ごとの、カードの「このロボットがすること」の行の番号（0 始まり。行にならない手順は None）。
+
+    前の手順の結果を指す手順が1つの行の結果だけを指していれば、その行に入る（SQL → グラフ・Excel・メール）。
+    2つ以上の行を指す手順（3つの表をまとめる Excel）と、何も指さない手順は新しい行。
+    行にしない下ごしらえの手順（宛先を探す・自分が誰か）は、次の行に入る（最後に余れば最後の行）。
+    行の組み立て（_robot_does）と、行を飛ばす設定（_robot_set_rows_off）が同じ分け方を使う。
+    """
+    out: list = [None] * len(steps)
+    row_of: dict = {}                       # result_id → 行の番号
+    pending: list[int] = []                 # 行にしない手順（次の行に入れる）
+    n = 0
+    for i, s in enumerate(steps):
+        if not isinstance(s, dict):
+            continue
+        if str(s.get("name") or "") in _ROBOT_DOES_HIDDEN:
+            pending.append(i)
+            continue
+        refs = {row_of[x] for x in _robot_arg_strings(s.get("arguments") or {}) if x in row_of}
+        if len(refs) == 1:
+            idx = refs.pop()
+        else:
+            idx, n = n, n + 1
+        for j in pending + [i]:
+            out[j] = idx
+        pending = []
+        for rid in _as_ids(s.get("produced")):
+            row_of[rid] = idx
+    if n:
+        for j in pending:
+            out[j] = n - 1
+    return out
+
+
+def _robot_set_rows_off(robot: dict, rows_off) -> None:
+    """カードでチェックを外した行（rows_off＝行の番号の一覧。0 始まり）を、実行のときに飛ばす設定にする。
+
+    飛ばす行の手順に off の印を付けるだけで、手順そのものは残す（チェックを戻せば、また動く）。
+    ValueError は画面にそのまま出す。
+    """
+    steps = robot.get("steps") or []
+    step_rows = _robot_step_rows(steps)
+    n_rows = max((x for x in step_rows if x is not None), default=-1) + 1
+    if not isinstance(rows_off, list) or any(isinstance(x, bool) or not isinstance(x, int) for x in rows_off):
+        raise ValueError("飛ばす行の指定が正しくありません。")
+    off = set(rows_off)
+    if any(x < 0 or x >= n_rows for x in off):
+        raise ValueError("飛ばす行が見つかりません。画面を開き直してください。")
+    if off and len(off) >= n_rows:
+        raise ValueError("すべての行を飛ばすことはできません。動かす行を1つは残してください。")
+    # 飛ばす行が取るデータを、動かす行が使っていないか（使っていると、実行のときに必ず止まる）。
+    # 登録のときの「外した質問で取ったデータを使っています」と同じ決まり
+    made: dict = {}                         # 飛ばす行が作る result_id → その行
+    for i, s in enumerate(steps):
+        if isinstance(s, dict) and step_rows[i] in off:
+            for rid in _as_ids(s.get("produced")):
+                made[rid] = step_rows[i]
+    for i, s in enumerate(steps):
+        if not isinstance(s, dict) or step_rows[i] is None or step_rows[i] in off:
+            continue
+        need = sorted({made[x] for x in _robot_arg_strings(s.get("arguments") or {}) if x in made})
+        if need:
+            raise ValueError(f"行{step_rows[i] + 1} は、行{need[0] + 1} が取るデータを使っています。"
+                             f"行{need[0] + 1} を飛ばすなら、行{step_rows[i] + 1} も飛ばしてください。")
+    for i, s in enumerate(steps):
+        if not isinstance(s, dict):
+            continue
+        if step_rows[i] in off:
+            s["off"] = True
+        else:
+            s.pop("off", None)
+
+
+def _robot_off_pattern(robot: dict) -> list[bool]:
+    """手順ごとの「飛ばすか」の並び（飛ばす行の設定が変わったかを比べる）。"""
+    return [bool(s.get("off")) for s in (robot.get("steps") or []) if isinstance(s, dict)]
+
+
+def _robot_live_tables(robot: dict) -> list[str]:
+    """動かす手順が使う表。飛ばす手順だけが使う表は入れない。
+
+    実行の前の点検（表が消えていないか）と取り込み直しに使う。飛ばす行の表が消えていても、
+    残りの行は動かせる（「消えた表を使う行だけ飛ばす」ができる）。
+    表の削除の下見・改名の反映は、飛ばす手順も含めた全部の表（robot["tables"]）を見る。
+    """
+    tables = [str(t) for t in (robot.get("tables") or [])]
+    steps = [s for s in (robot.get("steps") or []) if isinstance(s, dict)]
+    if not tables or not any(s.get("off") for s in steps):
+        return tables
+    live = [s for s in steps if not s.get("off")]
+    # 登録のときと同じ見方（SQL に名前が出てくる表。自作の道具は、道具の定義の側の SQL）
+    known = [{"name": "", "alias": "", "tables": tables}]
+    custom_sql = {t.get("name"): str(t.get("sql") or "")
+                  for t in custom_tools.collect_everywhere(include_disabled=True)}
+    sqls = [sql for s in live for sql in _robot_sqls(s.get("arguments") or {})]
+    sqls += [custom_sql[s.get("name")] for s in live if custom_sql.get(s.get("name"))]
+    used = {t["table"] for sql in sqls for t in tables_in_sql(sql, known, limit=len(tables) + 1)}
+    return [t for t in tables if t in used]
+
+
 def _robot_does_text(s: dict, fill, fill_dates) -> str:
     """行の文。会話のときに AI が手順ごとに書いた目的（purpose）。無ければ件名・題名・ファイル名・道具名から。"""
     name = str(s.get("name") or "")
@@ -14380,47 +14565,49 @@ def _robot_does(r: dict, holes: list[dict], cur_vals: dict, now: datetime, prev:
         return swap_re.sub(one, text) if swap_re else text
 
     rows: list[dict] = []
-    row_of: dict = {}                       # result_id → 行の番号
+    steps = r.get("steps") or []
+    step_rows = _robot_step_rows(steps)     # 手順 → 行の番号（行を飛ばす設定と同じ分け方）
     pending: list[str] = []                 # 行にしない手順の値の鍵（次の行に付ける）
     counts = {"表": 0, "グラフ": 0}
     files: list[str] = []
     er = mail = False
-    for s in r.get("steps") or []:
+    for i, s in enumerate(steps):
         if not isinstance(s, dict):
             continue
         name = str(s.get("name") or "")
         args = s.get("arguments") or {}
         keys = [k for k in dict.fromkeys(_ROBOT_HOLE.findall(json.dumps(args, ensure_ascii=False))) if k in by_key]
-        if name in ("run_sql_query", "pivot_table"):
-            counts["表"] += 1
-        elif name.startswith("plot_"):
-            counts["グラフ"] += 1
-        er = er or name == "show_er_diagram"
-        mail = mail or name == "compose_email"
-        if name in tools.FOLDER_TOOLS:
-            files.append(_robot_out_label(s))
+        live = not s.get("off")             # カードでチェックを外した行の手順は飛ばす（結果の一言にも数えない）
+        if live:
+            if name in ("run_sql_query", "pivot_table"):
+                counts["表"] += 1
+            elif name.startswith("plot_"):
+                counts["グラフ"] += 1
+            er = er or name == "show_er_diagram"
+            mail = mail or name == "compose_email"
+            if name in tools.FOLDER_TOOLS:
+                files.append(_robot_out_label(s))
         if name in _ROBOT_DOES_HIDDEN:
             pending += keys
             continue
-        refs = {row_of[x] for x in _robot_arg_strings(args) if x in row_of}
-        if len(refs) == 1:
-            idx = refs.pop()
+        idx = step_rows[i]
+        if idx < len(rows):
             rows[idx]["outputs"].append(_robot_out_label(s))
         else:
-            idx = len(rows)
             rows.append({"text": _robot_does_text(s, fill, fill_dates), "outputs": [], "keys": [],
-                         "base": _robot_out_label(s)})
+                         "base": _robot_out_label(s), "live": False})
         row = rows[idx]
+        row["live"] = row["live"] or live
         row["keys"] += [k for k in pending + keys if k not in row["keys"]]
         pending = []
-        for rid in _as_ids(s.get("produced")):
-            row_of[rid] = idx
     if pending and rows:
         rows[-1]["keys"] += [k for k in pending if k not in rows[-1]["keys"]]
     for row in rows:
         base = row.pop("base")
         row["outputs"] = row["outputs"] or [base]     # 結果からグラフなどを作った行は、その行の「表」を出さない
         row["keys"].sort(key=lambda k: k[0] != "h")   # 値を先、日付をあと（それぞれは出てきた順）
+        if not row.pop("live"):
+            row["off"] = True                         # この行は飛ばす（カードでチェックを外した）。動かす行には付けない
     made = [f"{k}{n}{'つ' if n < 10 else '個'}" for k, n in counts.items() if n] + (["ER図"] if er else [])
     parts = ["実行するたびに、新しい会話に結果が残ります" + (f"（{'・'.join(made)}）" if made else "")]
     if files:
@@ -14616,10 +14803,12 @@ def _robot_summary_material(robot: dict) -> str:
     questions = [str(q) for q in (robot.get("questions") or []) if q]
     if questions:
         lines.append("元の質問: " + " ／ ".join(questions))
-    steps = [s for s in (robot.get("steps") or []) if isinstance(s, dict)]
-    if d["rows"]:
+    # カードでチェックを外した行（実行のときに飛ばす）は渡さない＝説明に書かせない
+    steps = [s for s in (robot.get("steps") or []) if isinstance(s, dict) and not s.get("off")]
+    rows = [row for row in d["rows"] if not row.get("off")]
+    if rows:
         lines.append("手順（このロボットがすること）:")
-        for i, row in enumerate(d["rows"], 1):
+        for i, row in enumerate(rows, 1):
             text = re.sub(r"（宛先 [^）]*）", "", row["text"])
             lines.append(f"{i}. {text}（できあがるもの: {'・'.join(row['outputs'])}）")
     else:
@@ -14677,32 +14866,36 @@ def robot_summary_start(user, rid: str) -> str:
     def _run():
         rag.set_current_user(user)                 # トークンの記録に、誰の分かを残す
         try:
-            robot = robot_get(user, rid)
-            if robot is None:
-                return
-            try:
-                text = llm.describe_robot(_robot_summary_material(robot), model=model)
-                # 材料に無い印（{{h9}} など）は落とす
-                text = _robot_summary_clean(text, [h for h in (robot.get("holes") or []) if isinstance(h, dict)])
-                if not text:
-                    raise ValueError("AIの説明が空で返ってきました。")
-                error = ""
-            except Exception as e:
-                text, error = "", str(e)[:200]
-                print(f"[robot] 説明を書けませんでした（{getattr(user, 'username', user)}・{rid}）: {e}")
-            with _robots_lock:
-                latest = robot_get(user, rid)
-                if latest is None:
+            for attempt in range(3):
+                robot = robot_get(user, rid)
+                if robot is None:
                     return
-                cur = latest.get("summary") if isinstance(latest.get("summary"), dict) else {}
-                if cur.get("by") == "user" and str(cur.get("at") or "") >= started:
-                    return                         # 書いている間に本人が直した。そちらを残す
-                if error:
-                    new = ({**cur, "error": error} if cur.get("text")
-                           else {"text": "", "by": "ai", "at": chats.now(), "error": error})
-                else:
-                    new = {"text": text, "by": "ai", "at": chats.now()}
-                _robot_set_summary(user, rid, new)
+                try:
+                    text = llm.describe_robot(_robot_summary_material(robot), model=model)
+                    # 材料に無い印（{{h9}} など）は落とす
+                    text = _robot_summary_clean(text, [h for h in (robot.get("holes") or []) if isinstance(h, dict)])
+                    if not text:
+                        raise ValueError("AIの説明が空で返ってきました。")
+                    error = ""
+                except Exception as e:
+                    text, error = "", str(e)[:200]
+                    print(f"[robot] 説明を書けませんでした（{getattr(user, 'username', user)}・{rid}）: {e}")
+                with _robots_lock:
+                    latest = robot_get(user, rid)
+                    if latest is None:
+                        return
+                    cur = latest.get("summary") if isinstance(latest.get("summary"), dict) else {}
+                    if cur.get("by") == "user" and str(cur.get("at") or "") >= started:
+                        return                     # 書いている間に本人が直した。そちらを残す
+                    if not error and attempt < 2 and _robot_off_pattern(latest) != _robot_off_pattern(robot):
+                        continue                   # 書いている間に、飛ばす行が変わった。いまの行で書き直す（古い行の説明は入れない）
+                    if error:
+                        new = ({**cur, "error": error} if cur.get("text")
+                               else {"text": "", "by": "ai", "at": chats.now(), "error": error})
+                    else:
+                        new = {"text": text, "by": "ai", "at": chats.now()}
+                    _robot_set_summary(user, rid, new)
+                return
         except Exception as e:
             print(f"[robot] 説明を書き込めませんでした（{rid}）: {e}")
         finally:
@@ -14729,7 +14922,8 @@ def _robot_steps_detail(steps: list[dict], holes: list[dict] | None = None) -> l
                               ensure_ascii=False, indent=1)
         text = _robot_show_tokens(text, holes or [])
         out.append({"i": i, "name": s.get("name"), "label": TOOL_LABELS.get(s.get("name"), s.get("name")),
-                    "text": text[:4000], "explanation": str(args.get("explanation") or "")})
+                    "text": text[:4000], "explanation": str(args.get("explanation") or ""),
+                    "off": bool(s.get("off"))})     # カードでチェックを外した行の手順（実行のときに飛ばす）
     return out
 
 
@@ -14768,6 +14962,8 @@ def _robot_row(r: dict, settings: dict | None = None, mail=None) -> dict:
             # 古い画面からの保存を見分ける（robots_update）
             "updated_at": str(r.get("updated_at") or ""),
             "n_steps": len(steps),
+            # 実行のときに動く手順の数（カードでチェックを外した行の手順を除く）
+            "n_run": sum(1 for s in steps if not (isinstance(s, dict) and s.get("off"))),
             "schedule": {**sch, "next_at": nxt_s.isoformat(timespec="minutes") if nxt_s else "",
                          # 管理者の最低間隔より短い設定。動かない（間隔を直すまで）
                          "floor_blocked": floor_blocked},
@@ -14833,7 +15029,20 @@ def _robot_rows(user) -> list[dict]:
         mail = mailer.settings()
     except Exception:
         mail = None
-    return [_robot_row(r, settings, mail) for r in robots_list(user)]
+
+    def there(cid) -> bool:
+        return bool(cid) and chats._chat_file(user, str(cid)).exists()
+
+    out = []
+    for r in robots_list(user):
+        row = _robot_row(r, settings, mail)
+        # カードから会話を開けるように（元の会話・実行履歴の各回の結果）。本人の一覧にだけ付ける。
+        # もう消えている会話は、画面が「開く」を出さない（押してから「ありません」にしない）
+        row["from_chat"] = str(r.get("from_chat") or "")
+        row["from_alive"] = there(row["from_chat"])
+        row["history"] = [{**h, "alive": there(h.get("chat_id"))} for h in row["history"]]
+        out.append(row)
+    return out
 
 
 def _robot_question_times(chat: dict, steps: list[dict]) -> dict:
@@ -15048,7 +15257,8 @@ def robots_run():
     missing = _robot_missing_tables(robot)
     if missing:
         return jsonify({"error": f"表 {'、'.join(missing)} が見つかりません"
-                                 "（改名・削除された可能性）。マイロボットを作り直してください。"}), 400
+                                 "（改名・削除された可能性）。マイロボットを作り直すか、"
+                                 "その表を使う行のチェックを外してください（外した行は飛ばして動かせます）。"}), 400
     # 「いま試す」は管理者の最低間隔の対象外。連打だけ止める（次回の予定は動かさない）
     nxt = _robot_try_wait(robot)
     if nxt is not None:
@@ -15091,6 +15301,7 @@ def robots_update():
                                  "一覧を読み直したので、内容を確かめてからもう一度操作してください。",
                         "stale": True}), 409
     changed = False
+    rows_changed = False                # 飛ばす行が変わったか（変わったら、AI が書いた一言を書き直させる）
     if "name" in body:
         name = str(body.get("name") or "").strip()
         if not name or len(name) > ROBOT_NAME_MAX:
@@ -15108,6 +15319,15 @@ def robots_update():
         changed = True
     if "mail_table" in body:
         robot["mail_table"] = bool(body["mail_table"])
+        changed = True
+    if "rows_off" in body:
+        # 「このロボットがすること」でチェックを外した行（実行のときに飛ばす。手順は残すので、戻せばまた動く）
+        was = _robot_off_pattern(robot)
+        try:
+            _robot_set_rows_off(robot, body.get("rows_off"))
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
+        rows_changed = _robot_off_pattern(robot) != was
         changed = True
     if "schedule" in body:
         try:
@@ -15230,6 +15450,12 @@ def robots_update():
         robot_save(g.user, robot, check_dup=("name" if "name" in body else False))
     except ValueError as e:
         return jsonify({"error": str(e)}), 409
+    if rows_changed:
+        # 飛ばす行が変わると「何をするロボットか」も変わる。AI が書いた一言は、動かす行だけで書き直させる（裏で）。
+        # 本人が書いた説明はそのまま（直すかどうかは本人が決める）
+        sm = robot.get("summary") if isinstance(robot.get("summary"), dict) else {}
+        if sm.get("text") and sm.get("by") == "ai":
+            robot_summary_start(g.user, robot["id"])
     return jsonify({"ok": True, "robots": _robot_rows(g.user)})
 
 

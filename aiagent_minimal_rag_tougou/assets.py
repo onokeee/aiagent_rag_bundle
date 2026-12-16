@@ -870,6 +870,11 @@ window.MANAGE = { intervals: {{ intervals|tojson }}, refresh: () => loadManage(t
     <button class="btn btn--sm sbsec__act" id="newChat">＋ 新規</button>
   </summary>
   <div class="sbsec__body">
+    {# マイロボットの実行結果が一覧にあるときだけ出す（renderHistory が出し入れする）。状態はこの端末に覚える #}
+    <label class="histfilter hidden" id="histHideRobotsBox"
+           title="マイロボットを実行するたびにできる会話（🤖 で始まるもの）を、この一覧に出しません。会話は消えません（マイロボットの実行履歴から開けます）">
+      <input type="checkbox" id="histHideRobots"> ロボットの実行結果を表示しない
+    </label>
     <div id="historyList"></div>
   </div>
 </details>
@@ -1987,7 +1992,7 @@ window.MEMORY_SETTINGS_INIT = { settings: {{ settings|tojson }} };
           <div class="acc__body small">
             <dl class="robotdetail">
               <dt>手順</dt>
-              <dd>{% for sd in r.steps_detail %}<div><span class="badge">手順{{ sd.i }}</span> <b>{{ sd.label }}</b></div><pre class="mono">{{ sd.text }}</pre>{% if sd.explanation %}<div class="muted" style="margin:-4px 0 8px">{{ sd.explanation }}</div>{% endif %}{% endfor %}</dd>
+              <dd>{% for sd in r.steps_detail %}<div><span class="badge">手順{{ sd.i }}</span> <b>{{ sd.label }}</b>{% if sd.off %} <span class="muted">（飛ばす設定）</span>{% endif %}</div><pre class="mono">{{ sd.text }}</pre>{% if sd.explanation %}<div class="muted" style="margin:-4px 0 8px">{{ sd.explanation }}</div>{% endif %}{% endfor %}</dd>
               <dt>元の質問</dt><dd>{{ r.questions|join(' ／ ') or '—' }}</dd>
               <dt>実行日で変わる値</dt><dd>{% if r.dates %}{% for d in r.dates %}{{ d.label }}（登録時 {{ d.sample }} → 今日なら {{ d.now }}）{% if not loop.last %}、{% endif %}{% endfor %}{% else %}なし{% endif %}{% if r.holes %}／変えられる値: {% for h in r.holes %}{{ h.label }}＝{{ h.value }}{% if h.match_label %}（{{ h.match_label }}）{% endif %}{% if not loop.last %}、{% endif %}{% endfor %}{% endif %}</dd>
               <dt>使う表</dt><dd>{{ r.tables|join('、') or 'なし' }}</dd>
@@ -3215,6 +3220,11 @@ details.acc.is-target {
    回答を待っているかが分かる。新しい会話（まだ一覧に無い）は仮の行を先頭に出す */
 .histitem .spinner { width: 12px; height: 12px; border-width: 2px; flex: none; }
 .histitem--pending { opacity: .85; }
+/* 履歴の上の「ロボットの実行結果を表示しない」 */
+.histfilter { display: flex; align-items: center; gap: 6px; padding: 2px 9px 6px; font-size: 12px;
+              color: var(--muted); cursor: pointer; }
+.histfilter.hidden { display: none; }
+.histfilter input { margin: 0; }
 /* マイロボット: 登録ダイアログの質問ごとの囲いと、一覧のカード */
 .robotturn { padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm);
              margin-bottom: 8px; }
@@ -3229,6 +3239,12 @@ details.acc.is-target {
                   font-size: 12px; display: flex; align-items: center; justify-content: center; margin-top: 1px; }
 .robotdoes__text { font-size: 13.5px; line-height: 1.55; overflow-wrap: anywhere; }
 .robotdoes__outs { display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-end; }
+/* 行ごとのチェック（外した行は実行のときに飛ばす）。行が2つ以上あるロボットだけに出す */
+.robotdoes__list--pick .robotdoes__row { grid-template-columns: 18px 22px minmax(0, 1fr) auto; }
+.robotdoes__check { margin: 4px 0 0; cursor: pointer; }
+.robotdoes__row--off .robotdoes__num, .robotdoes__row--off .robotdoes__text,
+.robotdoes__row--off .robotdoes__outs .badge:not(.robotdoes__skip) { opacity: .45; }
+.robotdoes__hint { font-size: 12px; font-weight: 400; color: var(--muted); margin-left: 8px; }
 .robotdoes__chip { border: none; background: var(--accent-weak); color: var(--accent); border-radius: 999px;
                    padding: 1px 9px; font: inherit; font-size: 12px; cursor: pointer; margin: 4px 4px 0 0; }
 .robotdoes__chip:hover { text-decoration: underline; }
@@ -6628,12 +6644,31 @@ function pendingRow() {
         el('span', { class: 'small muted' }, '回答待ち'));
 }
 
+/** 「ロボットの実行結果を表示しない」の状態（この端末に覚える。覚えられない環境では、開いている間だけ）。 */
+let hideRobots = false;
+try { hideRobots = localStorage.getItem('histHideRobots') === '1'; } catch (e) { /* 既定（表示する）のまま */ }
+let historyItems = [];        // いま持っている履歴の一覧（チェックを切り替えたときに描き直す）
+
 function renderHistory(items) {
     const box = $('#historyList');
+    historyItems = items;
     box.replaceChildren();
+    // マイロボットの実行結果（実行のたびに1つ増える）を隠す。会話は消さない。
+    // チェックは実行結果が一覧にあるときだけ出す（ロボットを使っていない人には出さない）
+    const filterBox = $('#histHideRobotsBox');
+    if (filterBox) {
+        filterBox.classList.toggle('hidden', !items.some(c => c.robot));
+        $('#histHideRobots').checked = hideRobots;
+    }
+    // いま開いている会話は、隠す設定でも出す（「いま試す」の直後は実行結果の会話を開いているので）
+    const hidden = items.filter(c => hideRobots && c.robot && c.id !== currentChatId).length;
+    items = items.filter(c => !(hideRobots && c.robot && c.id !== currentChatId));
     if (busy && !busyChatId) box.append(pendingRow());   // 新しい会話の質問を送信中
     if (!items.length) {
-        if (!(busy && !busyChatId)) box.append(el('div', { class: 'small muted' }, 'まだ履歴はありません。'));
+        if (!(busy && !busyChatId)) {
+            box.append(el('div', { class: 'small muted' },
+                hidden ? `ロボットの実行結果 ${hidden} 件を表示していません。` : 'まだ履歴はありません。'));
+        }
         return;
     }
     items.forEach(c => {
@@ -6653,7 +6688,11 @@ function renderHistory(items) {
             el('button', {
                 class: 'histitem__del', title: '削除',
                 onclick: async () => {
-                    if (!confirm(`「${c.title}」を削除しますか？`)) return;
+                    // マイロボットの元になった会話は、自動では消えないようにしてある。自分で消すときは先に伝える
+                    const warn = c.keep
+                        ? '\nこの会話はマイロボットの元になった会話です。削除すると、マイロボットの画面から開けなくなります（ロボットはそのまま動きます）。'
+                        : '';
+                    if (!confirm(`「${c.title}」を削除しますか？${warn}`)) return;
                     try {
                         await api('/api/chat/delete', { id: c.id });
                     } catch (e) { toast(e.message, 'warn'); }   // 無反応にしない
@@ -8340,6 +8379,12 @@ document.addEventListener('DOMContentLoaded', () => {
     showEmpty();
     wireScope();
     renderHistory(window.CHAT_INIT.history || []);
+    // 「ロボットの実行結果を表示しない」。切り替えたらその場で描き直し、この端末に覚える
+    $('#histHideRobots').addEventListener('change', ev => {
+        hideRobots = ev.target.checked;
+        try { localStorage.setItem('histHideRobots', hideRobots ? '1' : '0'); } catch (e) { /* 覚えられなくても、開いている間は効く */ }
+        renderHistory(historyItems);
+    });
     if (currentChatId) openChat(currentChatId);
 
     watchScroll();
@@ -12578,7 +12623,7 @@ function askHoles(r) {
         } }, '実行する');
         // 背景クリック・×で閉じたときは null（枠側がどの経路でも onClose を1回呼ぶ）
         const close = modal(`マイロボット「${r.name}」`, body,
-            [go, el('span', { class: 'small muted' }, `${r.n_steps}手順を実行します`)],
+            [go, el('span', { class: 'small muted' }, `${r.n_run ?? r.n_steps}手順を実行します`)],
             { onClose: () => finish(null) });
         const first = Object.values(inputs)[0];
         if (first) { first.focus(); first.select(); }
@@ -12858,15 +12903,53 @@ function doesBlock(r) {
                                   onclick: () => jump(k) }, text);
         }).filter(Boolean);
     };
+    // 行ごとのチェック。外した行は実行のときに飛ばす（手順は残るので、戻せばまた動く）。行が1つだけなら出さない
+    const canSkip = d.rows.length > 1;
+    const toggle = async (i, box) => {
+        const off = d.rows.map((x, j) => (j === i ? !box.checked : !!x.off) ? j : -1).filter(j => j >= 0);
+        box.disabled = true;
+        try {
+            const res = await api('/api/robots/update', { id: r.id, rows_off: off, stamp: r.updated_at });
+            const fresh = res.robots.find(x => x.id === r.id);
+            if (fresh) Object.assign(r, fresh);
+            // 行を飛ばすと、結果の一言・詳細の手順・実行する手順の数も変わるので、このカードを作り直す
+            const old = document.querySelector(`[data-robot="${r.id}"]`);
+            if (old) {
+                const open = [...old.querySelectorAll('details')].map(x => x.open);   // 開いていた欄（実行履歴・詳細）は開いたまま
+                const made = card(r);
+                made.querySelectorAll('details').forEach((x, j) => { x.open = !!open[j]; });
+                old.replaceWith(made);
+            }
+            watchSummaries();      // AI が書いた説明は、動かす行だけで書き直される（書き上がったら出し直す）
+            toast(off.includes(i) ? `行${i + 1} は、次の実行から飛ばします（チェックを戻せば、また動きます）。`
+                                  : `行${i + 1} を、次の実行から動かします。`);
+        } catch (e) {
+            box.checked = !box.checked;
+            box.disabled = false;
+            toast(e.message, 'err', 9000);
+            reloadRobotsIfStale(e);
+        }
+    };
     return el('div', { class: 'robotdoes', 'data-does': r.id },
-        el('div', { class: 'robotdoes__head' }, 'このロボットがすること'),
+        el('div', { class: 'robotdoes__head' }, 'このロボットがすること',
+           canSkip ? el('span', { class: 'robotdoes__hint' }, 'チェックを外した行は、実行のときに飛ばします') : null),
         summaryBox(r),
-        el('ol', { class: 'robotdoes__list' }, ...d.rows.map((row, i) => {
+        el('ol', { class: 'robotdoes__list' + (canSkip ? ' robotdoes__list--pick' : '') }, ...d.rows.map((row, i) => {
             const cs = chips(row.keys || []);
-            return el('li', { class: 'robotdoes__row' },
+            const box = canSkip ? el('input', { type: 'checkbox', class: 'robotdoes__check',
+                'aria-label': `行${i + 1} を実行する`,
+                title: 'チェックを外すと、この行は実行のときに飛ばします（設定は残るので、戻せばまた動きます）' }) : null;
+            if (box) {
+                box.checked = !row.off;
+                box.addEventListener('change', () => toggle(i, box));
+            }
+            return el('li', { class: 'robotdoes__row' + (row.off ? ' robotdoes__row--off' : '') },
+                box,
                 el('span', { class: 'robotdoes__num' }, String(i + 1)),
                 el('div', { class: 'robotdoes__text' }, row.text, cs.length ? el('div', {}, ...cs) : null),
-                el('div', { class: 'robotdoes__outs' }, ...(row.outputs || []).map(o => el('span', { class: 'badge' }, o))));
+                el('div', { class: 'robotdoes__outs' },
+                   row.off ? el('span', { class: 'badge robotdoes__skip' }, '飛ばす') : null,
+                   ...(row.outputs || []).map(o => el('span', { class: 'badge' }, o))));
         })),
         d.result ? el('div', { class: 'robotdoes__result' }, `結果: ${d.result}`) : null);
 }
@@ -12967,7 +13050,7 @@ function card(r) {
         }, Math.min(Math.max(new Date(r.next_run) - Date.now() + 500, 1000), 10 * 60 * 1000));
     }
     const meta = cardMeta(r);
-    return el('div', { class: 'card robotcard' },
+    return el('div', { class: 'card robotcard', 'data-robot': r.id },
         el('div', { class: 'row', style: 'align-items:center;gap:10px' },
             icon('spark'),
             el('div', { class: 'grow', style: 'min-width:0' },
@@ -13266,7 +13349,26 @@ function mailRow(r) {
            '本文は登録時の文章のまま送られます。数字を本文に書いている場合は毎回同じ文になるので、数字は表に任せてください。'));
 }
 
-/** 実行履歴。いつ・手動か定期か・成否・一言。不具合はまずここを見る。 */
+/** カードから会話を開く（元の会話・実行履歴の各回の結果）。その会話を「いま開いている会話」にして、マイエージェントへ移る。 */
+async function openRobotChat(id) {
+    try {
+        await api('/api/chat/open', { id });
+        window.location.href = window.ROBOTS_INIT.agentUrl;
+    } catch (e) {
+        // 一覧を出したあとに消えた（自分で消した・件数の上限で押し出された）
+        toast(`この会話は開けませんでした: ${e.message}`, 'warn', 8000);
+    }
+}
+
+/** 「開く」のリンク（残っている会話だけ）。消えている会話は、その旨を文字で出す。 */
+function chatLink(id, alive, gone) {
+    return alive
+        ? el('button', { type: 'button', class: 'robotdoes__link', title: 'マイエージェントでこの会話を開きます',
+                         onclick: () => openRobotChat(id) }, '開く')
+        : el('span', { class: 'muted' }, gone);
+}
+
+/** 実行履歴。いつ・手動か定期か・成否・一言・その回の結果の会話。不具合はまずここを見る。 */
 function historyRow(r) {
     const rows = [...(r.history || [])].reverse();
     const label = rows.length
@@ -13278,12 +13380,15 @@ function historyRow(r) {
                 el('thead', {}, el('tr', {}, el('th', { style: 'width:120px' }, '日時'),
                                    el('th', { style: 'width:70px' }, '種類'),
                                    el('th', { style: 'width:60px' }, '結果'),
-                                   el('th', {}, '内容'))),
+                                   el('th', {}, '内容'),
+                                   el('th', { style: 'width:90px' }, '結果の会話'))),
                 el('tbody', {}, ...rows.map(h => el('tr', {},
                     el('td', { class: 'small' }, (h.at || '').slice(0, 16).replace('T', ' ')),
                     el('td', { class: 'small' }, h.source === 'schedule' ? '定期' : '試す'),
                     el('td', { class: 'small' }, h.ok ? '成功' : el('b', { style: 'color:var(--err)' }, '失敗')),
-                    el('td', { class: 'small', style: 'white-space:pre-wrap' }, h.message || ''))))))
+                    el('td', { class: 'small', style: 'white-space:pre-wrap' }, h.message || ''),
+                    // その回の結果の会話。古い回の会話は、件数の上限や保存期間で消えていることがある
+                    el('td', { class: 'small' }, h.chat_id ? chatLink(h.chat_id, h.alive, '消えています') : '—'))))))
         : el('div', { class: 'small muted' }, 'まだ実行していません。');
     return el('details', { class: 'acc', style: 'margin-top:8px' },
         el('summary', { class: 'small', style: 'cursor:pointer' },
@@ -13298,8 +13403,9 @@ function historyRow(r) {
 function detailRow(r) {
     const sch = r.schedule || {};
     const steps = (r.steps_detail || []).map(sd => el('div', {},
-        el('div', {}, el('span', { class: 'badge' }, `手順${sd.i}`), ' ', el('b', {}, sd.label)),
-        el('pre', { class: 'mono' }, sd.text || ''),
+        el('div', {}, el('span', { class: 'badge' }, `手順${sd.i}`), ' ', el('b', {}, sd.label),
+           sd.off ? el('span', { class: 'muted' }, '（飛ばす。上の「このロボットがすること」でチェックを外した行）') : null),
+        el('pre', { class: 'mono', style: sd.off ? 'opacity:.5' : null }, sd.text || ''),
         sd.explanation ? el('div', { class: 'small muted', style: 'margin:-4px 0 8px' }, sd.explanation) : null));
     const dl = el('dl', { class: 'robotdetail small' },
         el('dt', {}, '手順'), el('dd', {}, ...steps),
@@ -13323,7 +13429,10 @@ function detailRow(r) {
                     el('pre', { class: 'mono', style: 'white-space:pre-wrap' }, ms.body || ''))))
             : 'メールの手順はありません'),
         el('dt', {}, '元の質問'), el('dd', {}, (r.questions || []).join(' ／ ') || '—'),
-        el('dt', {}, '元の会話'), el('dd', {}, r.from_title || '—'),
+        // 元の会話は、このロボットが登録されている間は自動では消えない（自分で消したときだけ「消えています」）
+        el('dt', {}, '元の会話'), el('dd', {}, r.from_title || '—',
+            r.from_chat ? el('span', { style: 'margin-left:8px' },
+                             chatLink(r.from_chat, r.from_alive, '（この会話は消えています）')) : null),
         el('dt', {}, '作成・更新'), el('dd', {}, `${(r.created_at || '').replace('T', ' ')} ／ ${(r.updated_at || '').replace('T', ' ')}`),
         el('dt', {}, '前回の実行'), el('dd', {}, r.last_run ? `${r.last_run.replace('T', ' ')}（${r.last_status === 'ok' ? '成功' : '失敗'}）${r.last_message || ''}` : 'まだ実行していません'));
     return el('details', { class: 'acc', style: 'margin-top:8px' },
@@ -13358,7 +13467,7 @@ async function run(r) {
     // 実行中の表示は閉じられない（閉じられると、走っている最中にもう一度押せてしまう）
     const close = window.ROBOT.modal(`マイロボット「${r.name}」`,
         el('div', { class: 'row', style: 'align-items:center;gap:8px;padding:8px 0' },
-            el('span', { class: 'spinner' }), `${r.n_steps}手順をいまの日付で動かしています…`),
+            el('span', { class: 'spinner' }), `${r.n_run ?? r.n_steps}手順をいまの日付で動かしています…`),
         [], { closable: false });
     try {
         const res = await api('/api/robots/run', { id: r.id, values });
