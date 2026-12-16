@@ -8243,14 +8243,55 @@ def iter_refresh_realtime(scope: list[dict]):
         refresh_profiles(later)
 
 
+def _view_sources(scope: list[dict], candidates: set) -> set:
+    """対象に入っているビューが中で読んでいる表のうち、candidates に入っているもの。
+
+    ビューは実体を持たず、読むたびに元の表を読む。ビューだけが対象のとき（ビューだけを読む
+    マイロボット・サイドバーで元の表を外してビューを残した質問）に元の表を取り込み直しから
+    外すと、元ファイルが書き換わっていても古い内容のまま答えてしまう。
+    ビューの中のビューもたどる。名前の見方は SQL の見張り（_view_closure）と同じにする
+    ＝ビューを通して読める表と、取り込み直す表が食い違わない。
+    """
+    out: set = set()
+    if not candidates:
+        return out
+    for s in scope:
+        try:
+            views = {str(v["name"]): str(v.get("sql") or "")
+                     for v in importer.list_views(Path(s["path"]))}
+        except (sqlite3.Error, OSError) as e:
+            # 定義を読めない（DBが混んでいる等）。名指しの表の取り込み直しまで止めない。
+            # ビューの分は前回の内容で答え、次の質問でまた試す
+            print(f"[realtime] ビューの元の表を調べられませんでした"
+                  f"（ビューの分は前回の内容で答えます）: {e}")
+            continue
+        todo = [t for t in (s.get("tables") or []) if t in views]
+        seen: set = set()
+        while todo:
+            v = todo.pop()
+            if v in seen:
+                continue
+            seen.add(v)
+            body = views[v]
+            out |= {c for c in candidates if _names_in(body, c)}
+            todo += [n for n in views if n not in seen and _names_in(body, n)]
+    return out
+
+
 def _iter_refresh_realtime(scope: list[dict], later: list, ahead: _ReadAhead):
     wanted = {str(s.get("name") or Path(s["path"]).name) for s in scope}
-    # 表まで指定されていれば、その表の設定だけを見る（SQLガードも同じ表しか通さないので
+    # 表まで指定されていれば、その表の設定だけを見る（SQLガードも対象の表しか通さないので
     # 外の表を追随させても読めない。ロボット実行は自分が使う表だけを渡してくる）
     wanted_tables = {t for s in scope for t in (s.get("tables") or [])}
-    todo = [job for job in realtime_jobs()
-            if job.get("db_file") in wanted
-            and (not wanted_tables or job.get("table") in wanted_tables)]
+    live = [job for job in realtime_jobs() if job.get("db_file") in wanted]
+    if wanted_tables:
+        # ただしビューは別。対象のビューが中で読む表は、名指しされていなくても読まれるので
+        # 一緒に追随させる。外れた表があるときだけ調べる（全部が対象のいつもの質問では何もしない）
+        outside = {str(job.get("table")) for job in live} - wanted_tables
+        if outside:
+            wanted_tables |= _view_sources(scope, outside)
+    todo = [job for job in live
+            if not wanted_tables or job.get("table") in wanted_tables]
     ahead.jobs = todo
     for i, job in enumerate(todo):
         if is_scraper(job):
@@ -13377,7 +13418,8 @@ def _robot_run(robot: dict, values: dict, test: dict | None = None) -> tuple[dic
                             "at": chats.now()}]}
     _persist(chat)
     # 質問と同じく、実行前に元ファイルへ追随させる。ただし対象はこのロボットが使う表だけ
-    # （無関係な表のスクレイピングまで待たされないように）。表を使わない手順だけなら何もしない
+    # （無関係な表のスクレイピングまで待たされないように）。表を使わない手順だけなら何もしない。
+    # 使う表がビューなら、その元の表も追随させる（jobs 側が足す。used にはビューの名前しか無い）
     used = set(robot.get("tables") or [])
     if used:
         _realtime_refresh([dict(s, tables=[t for t in s.get("tables") or [] if t in used])
